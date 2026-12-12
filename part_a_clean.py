@@ -3,6 +3,7 @@ import pandas as pd
 import hashlib
 import json
 import os
+import random
 
 from mock_api import MockTicketAPI
 from part_a_ingest import drop_duplicates_tickets, fetch_all
@@ -17,6 +18,7 @@ CLEAN_DIR = os.path.join("data", "clean")
 CLEAN_SUBSCRIBERS_PATH = os.path.join(CLEAN_DIR, "subscribers.csv")
 CLEAN_TICKETS_PATH = os.path.join(CLEAN_DIR, "tickets.csv")
 CLEAN_USAGE_PATH = os.path.join(CLEAN_DIR, "monthly_usage.csv")
+IMPUTATION_PATH = os.path.join("outputs", "imputation_experiment.csv")
 
 REJECTED_PATH = os.path.join("outputs", "rejected_rows.csv")
 CLEAN_LOG_PATH = os.path.join("outputs", "clean_log.json")
@@ -111,9 +113,7 @@ def step3_normalise_text(df):
 
 
 def step4_deduplicate(df):
-    """Drop exact duplicate rows (keep the first). Where a subscriber_id still repeats, keep the
-    row with the latest last_updated; on a tie, the one later in the file.
-    Returns (df, exact_dropped, stale_dropped)."""
+    
     before = len(df)
     df = df.drop_duplicates(keep="first").reset_index(drop=True)
     exact_dropped = before - len(df)
@@ -140,7 +140,7 @@ def step5_reject_bad_plans(df, plan_ids):
 
 
 def step6_convert_numbers(df):
-    """Convert the numeric columns. Tenure outside 1-72 and charges of 0 or below become missing."""
+
     df = df.copy()
     for col in NUMERIC_COLUMNS:
         df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
@@ -312,7 +312,49 @@ def write_clean_log():
 
    return log     
 
-   
+
+
+IMPUTATION_SEED = 7          # random.Random(7), as the brief requires
+IMPUTATION_SAMPLE_SIZE = 200
+def run_imputation_experiment(clean_path = CLEAN_SUBSCRIBERS_PATH, out_path = IMPUTATION_PATH) :
+
+    clean =  pd.read_csv(clean_path,dtype={"subscriber_id": str, "plan_id": str})
+
+    known = clean[~clean['monthly_charges_inr_imputed'].astype(bool)].sort_values('subscriber_id').reset_index(drop=True)
+    n = len(known)
+
+    rng = random.Random(IMPUTATION_SEED)
+    hidden_idx = rng.sample(range(n),IMPUTATION_SAMPLE_SIZE)
+
+    hidden = known.loc[hidden_idx]
+    remaining = known.drop(index = hidden_idx)
+     
+    global_mean = remaining['monthly_charges_inr'].mean()
+    global_median = remaining['monthly_charges_inr'].median()
+    plan_medians = remaining.groupby('plan_id')['monthly_charges_inr'].median()
+
+    predictions = {
+        "global_mean" : pd.Series(global_mean,index=hidden.index),
+        "global_median" : pd.Series(global_median,index = hidden.index),
+        "plan_median" : hidden["plan_id"].map(plan_medians)
+    } 
+    
+    true_charges = hidden["monthly_charges_inr"]
+
+    rows =[{'strategy' : name , "mae_inr" : round(float((true_charges-pred).abs().mean()),2)}
+           for name,pred in predictions.items()]
+
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    result = pd.DataFrame(rows, columns=["strategy", "mae_inr"])
+    result.to_csv(out_path,index=False)
+
+    return result,n 
+
+
+
+
+
+
 
 
 def main():
@@ -340,7 +382,16 @@ def main():
     for key, value in log.items():
         print(f"  {key}: {value}")
 
+    #task-6
+
+    experiment , n_known = run_imputation_experiment()  
+
+    print(f"Wrote {IMPUTATION_PATH} (200 hidden charges out of {n_known} known)")
+    print(experiment.to_string(index=False))  
+
 
 if __name__ == "__main__" :
     main()
+
+    
 
