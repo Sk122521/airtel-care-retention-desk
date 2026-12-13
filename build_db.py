@@ -7,6 +7,7 @@ import pandas as pd
 DB_PATH = os.path.join("data", "care.db")
 SCHEMA_PATH = "schema.sql"
 COUNTS_PATH = os.path.join("outputs", "db_counts.csv")
+CONSTRAINT_TESTS_PATH = os.path.join("outputs", "constraint_tests.csv")
 
 PLANS_PATH = os.path.join("data", "plans.csv")
 AGENTS_PATH = os.path.join("data", "agents.csv")
@@ -128,14 +129,110 @@ def build_database(db_path = DB_PATH):
         return table_counts(con)
     finally:
         con.close()
-     
+
+TEST_SUBSCRIBER_ID = "S9001"      # not in the data (ids run S0001 ... S2400)
+TEST_PHONE = "8000000001"         # not in the data (every generated phone starts with 9)
+TEST_TICKET_ID = "T9999"  # not in the data (3,582 tickets at most)
+
+
+def valid_test_subscriber():
+    """A complete, valid subscriber that does not exist yet (country left to its default)."""
+    return {
+        "subscriber_id": TEST_SUBSCRIBER_ID, "name": "Test Subscriber", "phone": TEST_PHONE,
+        "city": "Pune", "plan_id": "P01", "contract": "one-year", "tenure_months": 12,
+        "monthly_charges_inr": 299.0, "support_calls_30d": 0, "autopay": 1,
+        "signup_date": "2025-10-31", "cancellation_reason": None,
+        "retention_offer_declined": 0, "churned": 0,
+    }
+
+def valid_test_ticket(con):
+    """A complete ticket for an existing subscriber and an existing agent."""
+    subscriber_id = con.execute("SELECT subscriber_id FROM subscribers ORDER BY subscriber_id LIMIT 1").fetchone()[0]
+    agent_id = con.execute("SELECT agent_id FROM agents ORDER BY agent_id LIMIT 1").fetchone()[0]
+    return {
+        "ticket_id": TEST_TICKET_ID, "subscriber_id": subscriber_id,
+        "created_at": "2026-10-31T10:00:00", "category": "billing", "channel": "app",
+        "priority": "Low", "city": "Pune", "agent_id": agent_id, "resolution_hours": None,
+        "text": "Test ticket.",
+    }
+
+def insert_dict(con,table,row):
+    columns = list(row)
+    placeholders = ", ".join("?" for _ in columns)
+    con.execute(f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({placeholders})",
+                [row[c] for c in columns])
+
+def except_integrity_error(con,test_name,table,row):
+     try:
+         insert_dict(con,table,row)
+         result = {"test": test_name, "raised": False, "message": "no error raised"}
+     except sqlite3.IntegrityError as err:
+         result = {"test": test_name, "raised": True, "message": str(err)}
+     finally:
+        con.rollback()
+     return result
+
+def default_test(con):
+    row = valid_test_subscriber()
+    del row['support_calls_30d']
+    try:
+        insert_dict(con,"subscribers",row)
+        country, calls = con.execute(
+            "SELECT country, support_calls_30d FROM subscribers WHERE subscriber_id = ?",
+            (TEST_SUBSCRIBER_ID,)).fetchone()
+        result = {"test": "defaults", "raised": False,
+                  "message": f"country={country};support_calls_30d={calls}"}
+    except sqlite3.IntegrityError as err:
+        result = {"test": "defaults", "raised": True, "message": str(err)}
+    finally:
+        con.rollback()
+
+    return result        
+        
+
+
+def run_constraint_test(db_path = DB_PATH):
+    con = connect(db_path)
+    try:
+        existing_phone = con.execute( "SELECT phone FROM subscribers WHERE subscriber_id = 'S0001'").fetchone()[0]
+        results = [
+            except_integrity_error(con,"fk_unknown_plan", "subscribers",{**valid_test_subscriber(), "plan_id": "P99"}),
+             except_integrity_error(con, "pk_duplicate", "subscribers",{**valid_test_subscriber(), "subscriber_id": "S0001"}),
+              except_integrity_error(con,"unique_phone", "subscribers",{**valid_test_subscriber(), "phone": existing_phone}),
+               except_integrity_error(con,"not_null_name", "subscribers",{**valid_test_subscriber(), "name": None}),
+                except_integrity_error(con,"fk_unknown_subscriber", "tickets",{**valid_test_ticket(con), "subscriber_id": "S9999"}),
+                default_test(con)
+
+        ]
+        return results
+   
+    finally:     
+       con.close()
+
+
+def write_constraint_tests(results,path=CONSTRAINT_TESTS_PATH):
+    os.makedirs(os.path.dirname(path),exist_ok = True)
+    pd.DataFrame(results,columns=['test','raised','message']).to_csv(path,index=False)
+
 def main():
     counts = build_database()
     write_counts(counts)
 
     for (table,n) in counts.items():
         print(f" {table}: {n}")
-
+#task-2
+    results = run_constraint_test()    
+    write_constraint_tests(results)
+    con = connect()
+    try:
+        counts_after = table_counts(con)
+    finally:
+        con.close()
+    if counts_after != counts:
+        raise RuntimeError(f"constraint tests changed the data: {counts} -> {counts_after}")
+    print(f"Wrote {CONSTRAINT_TESTS_PATH} (table counts unchanged after the tests)")
+    for r in results:
+        print(f"  {r['test']}: raised={r['raised']} | {r['message']}")
 
 if __name__ == "__main__":
     main()
