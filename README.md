@@ -12,21 +12,19 @@ Run every command from the repository root, in this order. **Python 3.12 or newe
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
 # Part A: ingest, validate and clean
-python generate_data.py          # prints 2450 3582 8 30 16 40 14 and writes the eight files in data/
-python part_a_ingest.py          # fetches the tickets -> outputs/ingest_report.json
-python part_a_clean.py           # audit, clean files, rejected rows, clean log, imputation experiment
-python schema_check.py           # validates raw and clean records -> outputs/validation_report.csv
+python generate_data.py      # prints 2450 3582 8 30 16 40 14 and writes the eight files in data/
+python part_a_ingest.py      # fetches the tickets -> outputs/ingest_report.json
+python part_a_clean.py       # audit, clean files, rejected rows, clean log, imputation experiment
+python schema_check.py       # validates raw and clean records -> outputs/validation_report.csv
 
 # Part B: relational layer and SQL answers
-python build_db.py          # builds data/care.db (not committed), db_counts.csv, constraint_tests.csv
-python run_queries.py       # runs the nine queries in queries.sql -> outputs/sql_<name>.csv
-python part_b_reconcile.py  # subscriber_features.csv, pandas/DuckDB reconciliation, q01 count, timings
-```
-
+python build_db.py           # builds data/care.db (not committed), db_counts.csv, constraint_tests.csv
+python run_queries.py        # runs the nine queries in queries.sql -> outputs/sql_<name>.csv
+python part_b_reconcile.py   # subscriber_features.csv, pandas/DuckDB reconciliation, q01 count, timings
 ```
 
 ---
@@ -54,9 +52,11 @@ The three findings that would distort a churn model most all come from `outputs/
 
 ### A-2. Trade-off: how to fill missing monthly charges
 
-I fill a missing or invalid `monthly_charges_inr` with the median charge of the same plan (`plan_median`). On 200 known charges hidden at random (`random.Random(7)`), `plan_median` misses the true charge by **INR 50.25** on average, against **INR 187.15** for the global median and **INR 194.38** for the global mean (`outputs/imputation_experiment.csv`).
+I fill a missing or invalid `monthly_charges_inr` with the median charge of the same plan (`plan_median`). On 200 known charges hidden at random (`random.Random(7)`), `plan_median` misses the true charge by **INR 50.25** on average, against **INR 187.15** for the global median and **INR 194.38** for the global mean (`outputs/imputation_experiment.csv`). A wrong choice would therefore have cost **INR 136.90** (global median) to **INR 144.13** (global mean) of extra error per subscriber, or **INR 9,309.20** to **INR 9,800.84** of extra error across the 68 charges that were actually imputed (`outputs/imputation_cost.json`).
 
-A wrong choice would therefore have cost **INR 136.90** (global median) to **INR 144.13** (global mean) of extra error per subscriber, or **INR 9,309.20** to **INR 9,800.84** of extra error across the 68 charges that were actually imputed (`outputs/imputation_cost.json`). Plan median wins because a subscriber's charge is set mainly by their plan price. The rejected global median would be the better choice when `plan_id` itself is missing or unreliable, or for a plan with only a handful of subscribers, where a plan median rests on too few values to be stable.
+Plan median wins because a subscriber's charge is set mainly by their plan price. The rejected global median would be the better choice when `plan_id` itself is missing or unreliable, or for a plan with only a handful of subscribers, where a plan median rests on too few values to be stable.
+
+---
 
 ## Part B: Relational Layer and SQL Answers
 
@@ -66,25 +66,23 @@ A wrong choice would therefore have cost **INR 136.90** (global median) to **INR
 | `outputs/constraint_tests.csv` | Five bad inserts rejected with SQLite's own messages, and the defaults check `country=India;support_calls_30d=0` |
 | `outputs/sql_q01_filter.csv` ... `outputs/sql_q09_features.csv` | The answers to the nine named queries in `queries.sql` |
 | `outputs/subscriber_features.csv` | The feature table Part D trains on: 2,388 subscribers, 15 columns, 331 churners |
-| `outputs/sql_pandas_reconciliation.csv` | q02, q03, q05, q07 and q08 recomputed in pandas and q07 in DuckDB: all 6 match the SQL answers |
-| `outputs/q01_unpaged_rows.txt` | The q01 filter matches 31 subscribers before `LIMIT 10 OFFSET 5` |
-| `outputs/engine_comparison.csv` | Seconds for q07 and q08 in SQLite, pandas and DuckDB (median of 5 runs) |
+| `outputs/sql_pandas_reconciliation.csv` | `q02`, `q03`, `q05`, `q07` and `q08` recomputed in pandas and `q07` in DuckDB: all 6 match the SQL answers |
+| `outputs/q01_unpaged_rows.txt` | The `q01` filter matches 31 subscribers before `LIMIT 10 OFFSET 5` |
+| `outputs/engine_comparison.csv` | Seconds for `q07` and `q08` in SQLite, pandas and DuckDB (median of 5 runs) |
 
 ### B-1. Trade-off: which engine for a nightly job, and UNION against UNION ALL
 
-For a nightly job on 100 million rows I would use DuckDB. My measured times are honest but small-scale (`outputs/engine_comparison.csv`): q07 took 0.006419 s in SQLite, 0.005133 s in pandas and 0.007314 s in DuckDB, and q08 took 0.018673 s in SQLite, 0.235612 s in pandas and 0.009426 s in DuckDB. They come from a table of 2,388 subscribers and 14,328 usage rows, where every engine finishes in well under a second and start-up overhead is a large share of each time, so they do not prove which engine scales. The choice rests on how each engine is built: DuckDB stores data by column, uses all CPU cores and can work through data larger than memory, with the same SQL I already wrote; SQLite reads row by row on one core and is built for small transactional work; pandas must hold all 100 million rows in memory and runs most operations on one core, and its q08 (groupby + rolling) was already the slowest here.
+For a nightly job on 100 million rows I would use DuckDB. My measured times are honest but small-scale (`outputs/engine_comparison.csv`): `q07` took 0.006419 s in SQLite, 0.005133 s in pandas and 0.007314 s in DuckDB, and `q08` took 0.018673 s in SQLite, 0.235612 s in pandas and 0.009426 s in DuckDB. They come from a table of 2,388 subscribers and 14,328 usage rows, where every engine finishes in well under a second and start-up overhead is a large share of each time, so they do not prove which engine scales. The choice rests on how each engine is built: DuckDB stores data by column, uses all CPU cores and can work through data larger than memory, with the same SQL I already wrote; SQLite reads row by row on one core and is built for small transactional work; pandas must hold all 100 million rows in memory and runs most operations on one core, and its `q08` (groupby + rolling) was already the slowest here.
 
-In q05 (`outputs/sql_q05_set_operations.csv`), `UNION ALL` counts 1,501 while `UNION` counts 1,261. The gap of 240 is exactly `n_intersect`: subscribers who raised both a billing and a router ticket, counted once per list by `UNION ALL` and once in total by `UNION`. `UNION ALL` is the right choice when each membership counts on its own, for example sizing the billing queue and the router queue separately, and it is cheaper because it skips de-duplication. `UNION` is the right choice when counting people, for example how many distinct subscribers the care team would have to call.
-
+In `q05` (`outputs/sql_q05_set_operations.csv`), `UNION ALL` counts 1,501 while `UNION` counts 1,261. The gap of 240 is exactly `n_intersect`: subscribers who raised both a billing and a router ticket, counted once per list by `UNION ALL` and once in total by `UNION`. `UNION ALL` is the right choice when each membership counts on its own, for example sizing the billing queue and the router queue separately, and it is cheaper because it skips de-duplication. `UNION` is the right choice when counting people, for example how many distinct subscribers the care team would have to call.
 
 ### B-2. What each constraint prevented
 
-* **`fk_unknown_plan`** blocks a subscriber saved with a plan code that does not exist (a typo such as `P99`). Without it the subscriber would vanish from every query that joins plans with an `INNER JOIN`, including the q02 plan summary and the q09 feature table, so they would never be scored by the churn model.
+* **`fk_unknown_plan`** blocks a subscriber saved with a plan code that does not exist (a typo such as `P99`). Without it the subscriber would vanish from every query that joins plans with an `INNER JOIN`, including the `q02` plan summary and the `q09` feature table, so they would never be scored by the churn model.
 * **`pk_duplicate`** blocks the same subscriber being loaded twice, for example by re-running an import. Without it every count and churn rate would double-count that customer, and the copies could fall on both sides of Part D's train/test split.
 * **`unique_phone`** blocks two accounts sharing one phone number, usually a copy-paste error. Without it retention calls and SMS messages, such as porting codes, would reach the wrong customer.
 * **`not_null_name`** blocks a subscriber saved without a name from a half-filled form. Without it care agents could not address or verify the customer, and rows on the call list would be unusable.
 * **`fk_unknown_subscriber`** blocks a ticket logged against a subscriber who does not exist. Without it orphan tickets would inflate ticket counts and resolution statistics in Part C while never reaching any customer's features or follow-up.
-
 
 ---
 
@@ -100,19 +98,6 @@ In q05 (`outputs/sql_q05_set_operations.csv`), `UNION ALL` counts 1,501 while `U
 Where the brief left a detail open, these choices were made.
 
 ### Part A
-* `fetch_all()` returns the rows exactly as delivered (3,594) together with its stats; repeated `ticket_id` values are removed by a separate `drop_duplicate_tickets()`, and the report shows both counts.
-* The missing-token check goes through the same page-handling function as `fetch_all()`; "retried" is measured from the mock service's own call counter.
-* Validation runs as its own command (`python schema_check.py`) after `part_a_clean.py`, because its clean stage needs the cleaned file.
-* `created_at` is parsed and written back in its original ISO form (`2026-08-02T08:01:00`).
-* Boolean columns in CSV files are written as `True`/`False`; JSON files use `true`/`false`.
-* The tenure and support-call medians used for imputation are whole numbers (`30` and `1`), so the integer columns stay integers without rounding.
-* `outputs/imputation_cost.json` is an extra file, not named in the brief, so that the rupee cost quoted in A-2 is written by code rather than typed by hand.
 
-### Part B
-* `autopay` is stored as `1` (Yes) and `0` (No); an empty `signup_date`, `cancellation_reason` or open-ticket `resolution_hours` is stored as `NULL`.
-* The primary-key columns are also declared `NOT NULL`, because SQLite would otherwise accept a `NULL` text key.
-* `data/care.db` is rebuilt from scratch on every run of `build_db.py`; every test insert in the constraint tests is rolled back, and the script checks that the table counts are unchanged afterwards.
-* In `q09` the usage CTE is joined with an `INNER JOIN` (every clean subscriber has six months of usage); the plans join is the required `INNER JOIN` and the two ticket CTEs use the two `LEFT JOIN`s.
-* Besides the three columns the brief requires to be rounded, the `q02` and `q07` averages are rounded to 2 decimals for readability, which the brief allows.
-* `outputs/subscriber_features.csv` is copied from `outputs/sql_q09_features.csv` by `part_b_reconcile.py`, never by hand.
-* Each timing in `outputs/engine_comparison.csv` is the median of 5 runs; the seconds change from run to run and are informational only.
+* `fetch_all()` returns the rows exactly as delivered (3,594) together with its stats; repeated `ticket_id` values are removed by a separate `drop_duplicate_tickets()`, and the report shows both counts.
+
