@@ -1,15 +1,24 @@
-
+import json
 import os
 
+import numpy as np
 import pandas as pd
 
 TICKETS_PATH = os.path.join("data", "clean", "tickets.csv")
 DESCRIPTIVES_PATH = os.path.join("outputs", "descriptives.csv")
 OUTLIERS_PATH = os.path.join("outputs", "outliers.csv")
+SAMPLING_PATH = os.path.join("outputs", "sampling.csv")
+CLT_PATH = os.path.join("outputs", "clt.json")
 
 IQR_MULTIPLIERS = [1.0, 1.5, 3.0]
 Z_THRESHOLD = 3
 DECIMALS = 4          # values are written with 4 decimals; the brief compares them within 0.01
+
+SAMPLE_SIZE = 400     # Task 2 samples
+SAMPLE_SEED = 7       # random_state for the simple random and stratified samples
+CLT_SEED = 42         # np.random.default_rng(42)
+CLT_SAMPLES = 500     # number of samples drawn for the CLT
+CLT_SAMPLE_SIZE = 50  # size of each CLT sample, drawn with replacement
 
 
 # ================================================================ shared input
@@ -76,6 +85,67 @@ def write_outliers(rows, path=OUTLIERS_PATH):
     write_rows(rows, ["method", "parameter", "count"], path)
 
 
+# ================================================================ Task 2: sampling
+
+def draw_samples(closed):
+    """The three samples of about 400 closed tickets, exactly as the brief defines them."""
+    srs = closed.sample(SAMPLE_SIZE, random_state=SAMPLE_SEED)
+    stratified = closed.groupby("city", group_keys=False).sample(
+        frac=SAMPLE_SIZE / len(closed), random_state=SAMPLE_SEED)
+    convenience = closed.sort_values(["city", "ticket_id"]).head(SAMPLE_SIZE)
+    return {"srs": srs, "stratified": stratified, "convenience": convenience}
+
+
+def city_tvd(sample, population):
+    """Total variation distance between the sample's and the population's city shares:
+    half the sum of the absolute differences, over every city of the population."""
+    pop_share = population["city"].value_counts(normalize=True)
+    sample_share = sample["city"].value_counts(normalize=True).reindex(pop_share.index, fill_value=0.0)
+    return 0.5 * float((sample_share - pop_share).abs().sum())
+
+
+def sampling_rows(closed):
+    """method, n, mean_error, city_tvd for srs, stratified and convenience."""
+    population_mean = closed["resolution_hours"].mean()
+    rows = []
+    for method, sample in draw_samples(closed).items():
+        mean_error = abs(sample["resolution_hours"].mean() - population_mean)
+        rows.append((method, len(sample), round(float(mean_error), DECIMALS),
+                     round(city_tvd(sample, closed), DECIMALS)))
+    return rows
+
+
+def write_sampling(rows, path=SAMPLING_PATH):
+    write_rows(rows, ["method", "n", "mean_error", "city_tvd"], path)
+
+
+# ================================================================ Task 2: central limit theorem
+
+def central_limit_theorem(hours):
+    """500 samples of 50 drawn with replacement from the closed resolution_hours (in the row
+    order of data/clean/tickets.csv) with np.random.default_rng(42), one rng.choice per sample.
+    Compares the spread of the 500 sample means with the theoretical standard error."""
+    values = hours.to_numpy()
+    rng = np.random.default_rng(CLT_SEED)
+    means = np.array([rng.choice(values, size=CLT_SAMPLE_SIZE, replace=True).mean()
+                      for _ in range(CLT_SAMPLES)])
+    empirical_sd = float(np.std(means, ddof=1))                 # sample SD of the 500 means
+    theoretical_se = float(np.std(values, ddof=0) / np.sqrt(CLT_SAMPLE_SIZE))
+    return {
+        "empirical_sd_of_means": round(empirical_sd, DECIMALS),
+        "theoretical_se": round(theoretical_se, DECIMALS),
+        "ratio": round(empirical_sd / theoretical_se, DECIMALS),
+        "skew_of_means": round(float(pd.Series(means).skew()), DECIMALS),
+        "skew_of_population": round(float(hours.skew()), DECIMALS),
+    }
+
+
+def write_clt(result, path=CLT_PATH):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2)
+
+
 # ================================================================ run
 
 def main():
@@ -99,8 +169,19 @@ def main():
     for method, parameter, count in outlier_rows:
         print(f"  {method} {parameter}: {count}")
 
-    # Task 2 (sampling and CLT), Task 3 (hypothesis tests) and Task 4 (intervals and error
-    # rates) will be called from here.
+    # Task 2: sampling and the central limit theorem
+    samples = sampling_rows(closed)
+    write_sampling(samples)
+    print(f"Wrote {SAMPLING_PATH}")
+    for method, n, mean_error, tvd in samples:
+        print(f"  {method}: n={n} mean_error={mean_error} city_tvd={tvd}")
+    clt = central_limit_theorem(hours)
+    write_clt(clt)
+    print(f"Wrote {CLT_PATH}")
+    for key, value in clt.items():
+        print(f"  {key}: {value}")
+
+    # Task 3 (hypothesis tests) and Task 4 (intervals and error rates) will be called from here.
 
 
 if __name__ == "__main__":
