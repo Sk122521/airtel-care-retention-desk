@@ -1,3 +1,19 @@
+"""Part C: statistical evidence on ticket resolution times.
+
+"Closed tickets" are the rows of data/clean/tickets.csv with a non-empty resolution_hours
+(3,492 rows, kept in the file's row order). Every statistic uses them unless a task says otherwise.
+
+This file grows over four tasks:
+  * Task 1: describe resolution_hours and flag outliers  -> outputs/descriptives.csv,
+                                                             outputs/outliers.csv
+  * Task 2: sampling and the central limit theorem        -> outputs/sampling.csv,
+                                                             outputs/clt.json
+  * Task 3: five hypothesis tests                          -> outputs/hypothesis_tests.csv
+  * Task 4: confidence intervals and error rates           -> outputs/confidence_intervals.csv,
+                                                             outputs/error_rates.csv
+
+Run from the repository root:  python part_c_stats.py
+"""
 import json
 import os
 
@@ -12,6 +28,8 @@ SAMPLING_PATH = os.path.join("outputs", "sampling.csv")
 CLT_PATH = os.path.join("outputs", "clt.json")
 AGENTS_PATH = os.path.join("data", "agents.csv")
 HYPOTHESIS_PATH = os.path.join("outputs", "hypothesis_tests.csv")
+CI_PATH = os.path.join("outputs", "confidence_intervals.csv")
+ERROR_RATES_PATH = os.path.join("outputs", "error_rates.csv")
 
 IQR_MULTIPLIERS = [1.0, 1.5, 3.0]
 Z_THRESHOLD = 3
@@ -25,7 +43,12 @@ CLT_SAMPLE_SIZE = 50  # size of each CLT sample, drawn with replacement
 
 ALPHA = 0.05                                          # significance level for all five tests
 H0_MEAN_HOURS = 24                                    # T1: the promised mean resolution time
-METRO_CITIES = ["Bengaluru", "Delhi", "Hyderabad", "Mumbai"]   # T4 and T5
+METRO_CITIES = ["Bengaluru", "Delhi", "Hyderabad", "Mumbai"]   # T4, T5 and the intervals
+
+CONFIDENCE = 0.95                                     # 95% confidence intervals
+ERROR_RATE_SEED = 11                                  # np.random.default_rng(11), fresh per scenario
+ERROR_RATE_STUDIES = 2000                             # simulated studies per scenario
+ERROR_RATE_SCENARIOS = [(24, 40), (28, 40), (24, 160), (28, 160)]   # (true_mean, sample_size)
 
 
 # ================================================================ shared input
@@ -246,6 +269,63 @@ def write_hypothesis_tests(rows, path=HYPOTHESIS_PATH):
     write_rows(rows, ["test_id", "description", "statistic", "df", "p_value", "decision"], path)
 
 
+# ================================================================ Task 4: confidence intervals
+
+def confidence_interval_rows(closed, cities=METRO_CITIES, confidence=CONFIDENCE):
+    """95% interval mean +/- t x s / sqrt(n) for each metro city's closed tickets,
+    with t = the t distribution's 0.975 quantile at n - 1 degrees of freedom."""
+    rows = []
+    for city in cities:
+        x = closed.loc[closed["city"] == city, "resolution_hours"].to_numpy()
+        n = len(x)
+        mean = x.mean()
+        t_crit = stats.t.ppf(1 - (1 - confidence) / 2, n - 1)     # 0.975 quantile
+        half_width = t_crit * x.std(ddof=1) / np.sqrt(n)
+        rows.append((city, n, round(float(mean), DECIMALS),
+                     round(float(mean - half_width), DECIMALS),
+                     round(float(mean + half_width), DECIMALS)))
+    return rows
+
+
+def write_confidence_intervals(rows, path=CI_PATH):
+    write_rows(rows, ["city", "n", "mean", "ci_low", "ci_high"], path)
+
+
+# ================================================================ Task 4: error rates
+
+def rejection_rate(values, true_mean, sample_size, studies=ERROR_RATE_STUDIES,
+                   seed=ERROR_RATE_SEED, mu0=H0_MEAN_HOURS):
+    """Simulate `studies` one-sample t-tests of H0: mean = 24 and return the share that reject.
+
+    The population is the closed-ticket resolution_hours (row order of data/clean/tickets.csv)
+    shifted so that its mean equals true_mean. Each study draws sample_size values with
+    replacement from a generator np.random.default_rng(11) created fresh for this scenario, and
+    rejects when |t| exceeds the 5% two-sided critical value t(0.975, n - 1).
+      true_mean = 24 -> H0 is true, so the rejection rate is the Type I error rate.
+      true_mean = 28 -> H0 is false, so the rejection rate is the power (1 - Type II rate).
+    """
+    population = values - values.mean() + true_mean
+    rng = np.random.default_rng(seed)                       # fresh generator for each scenario
+    t_crit = stats.t.ppf(1 - ALPHA / 2, sample_size - 1)
+    rejections = 0
+    for _ in range(studies):
+        sample = rng.choice(population, size=sample_size, replace=True)
+        t_stat = (sample.mean() - mu0) / (sample.std(ddof=1) / np.sqrt(sample_size))
+        if abs(t_stat) > t_crit:
+            rejections += 1
+    return rejections / studies
+
+
+def error_rate_rows(hours):
+    values = hours.to_numpy()
+    return [(true_mean, n, rejection_rate(values, true_mean, n))
+            for true_mean, n in ERROR_RATE_SCENARIOS]
+
+
+def write_error_rates(rows, path=ERROR_RATES_PATH):
+    write_rows(rows, ["true_mean", "sample_size", "rejection_rate"], path)
+
+
 # ================================================================ run
 
 def main():
@@ -289,7 +369,18 @@ def main():
     for test_id, _desc, statistic, df, p_value, result in tests:
         print(f"  {test_id}: statistic={statistic} df={df} p={p_value:.3g} {result}")
 
-    # Task 4 (intervals and error rates) will be called from here.
+    # Task 4: confidence intervals and error rates
+    intervals = confidence_interval_rows(closed)
+    write_confidence_intervals(intervals)
+    print(f"Wrote {CI_PATH}")
+    for city, n, mean, low, high in intervals:
+        print(f"  {city}: n={n} mean={mean} 95% CI [{low}, {high}]")
+    error_rates = error_rate_rows(hours)
+    write_error_rates(error_rates)
+    print(f"Wrote {ERROR_RATES_PATH}")
+    for true_mean, n, rate in error_rates:
+        kind = "Type I error rate" if true_mean == H0_MEAN_HOURS else "power"
+        print(f"  true mean {true_mean}, n={n}: rejection rate {rate} ({kind})")
 
 
 if __name__ == "__main__":
