@@ -3,12 +3,15 @@ import os
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 TICKETS_PATH = os.path.join("data", "clean", "tickets.csv")
 DESCRIPTIVES_PATH = os.path.join("outputs", "descriptives.csv")
 OUTLIERS_PATH = os.path.join("outputs", "outliers.csv")
 SAMPLING_PATH = os.path.join("outputs", "sampling.csv")
 CLT_PATH = os.path.join("outputs", "clt.json")
+AGENTS_PATH = os.path.join("data", "agents.csv")
+HYPOTHESIS_PATH = os.path.join("outputs", "hypothesis_tests.csv")
 
 IQR_MULTIPLIERS = [1.0, 1.5, 3.0]
 Z_THRESHOLD = 3
@@ -19,6 +22,10 @@ SAMPLE_SEED = 7       # random_state for the simple random and stratified sample
 CLT_SEED = 42         # np.random.default_rng(42)
 CLT_SAMPLES = 500     # number of samples drawn for the CLT
 CLT_SAMPLE_SIZE = 50  # size of each CLT sample, drawn with replacement
+
+ALPHA = 0.05                                          # significance level for all five tests
+H0_MEAN_HOURS = 24                                    # T1: the promised mean resolution time
+METRO_CITIES = ["Bengaluru", "Delhi", "Hyderabad", "Mumbai"]   # T4 and T5
 
 
 # ================================================================ shared input
@@ -146,6 +153,99 @@ def write_clt(result, path=CLT_PATH):
         json.dump(result, f, indent=2)
 
 
+# ================================================================ Task 3: hypothesis tests
+# The t statistics are computed from their formulas with NumPy; SciPy gives the p-values
+# (from the t distribution) and runs the F test (ANOVA) and the chi-square test.
+
+def two_sided_t_p_value(t_stat, df):
+    """P(|T| >= |t|) for a t distribution with df degrees of freedom."""
+    return float(2 * stats.t.sf(abs(t_stat), df))
+
+
+def decision(p_value):
+    return "reject_H0" if p_value < ALPHA else "fail_to_reject_H0"
+
+
+def test_one_sample(hours, mu0=H0_MEAN_HOURS):
+    """T1. H0: the mean resolution time is 24 hours (two-sided).
+    t = (mean - 24) / (s / sqrt(n)), df = n - 1."""
+    x = hours.to_numpy()
+    n = len(x)
+    t_stat = (x.mean() - mu0) / (x.std(ddof=1) / np.sqrt(n))
+    df = n - 1
+    return t_stat, df, two_sided_t_p_value(t_stat, df)
+
+
+def test_weekday_weekend(closed):
+    """T2. H0: weekday and weekend tickets have the same mean resolution time.
+    t = (mean_weekday - mean_weekend) / sqrt(s1^2/n1 + s2^2/n2), with df = n1 + n2 - 2:
+    the Welch standard error with n1 + n2 - 2 degrees of freedom, a deliberate simplification
+    the brief asks for (not the Welch-Satterthwaite degrees of freedom)."""
+    weekday = pd.to_datetime(closed["created_at"]).dt.dayofweek < 5      # Monday=0 ... Friday=4
+    x1 = closed.loc[weekday, "resolution_hours"].to_numpy()
+    x2 = closed.loc[~weekday, "resolution_hours"].to_numpy()
+    n1, n2 = len(x1), len(x2)
+    se = np.sqrt(x1.var(ddof=1) / n1 + x2.var(ddof=1) / n2)
+    t_stat = (x1.mean() - x2.mean()) / se
+    df = n1 + n2 - 2
+    return t_stat, df, two_sided_t_p_value(t_stat, df)
+
+
+def test_paired_agents(agents):
+    """T3. H0: the mean of hours_before - hours_after over the 30 agents is 0.
+    Paired: the same agent is measured before and after the playbook training.
+    t = mean(d) / (s_d / sqrt(n)), df = n - 1."""
+    d = (agents["hours_before"] - agents["hours_after"]).to_numpy()
+    n = len(d)
+    t_stat = d.mean() / (d.std(ddof=1) / np.sqrt(n))
+    df = n - 1
+    return t_stat, df, two_sided_t_p_value(t_stat, df)
+
+
+def test_anova_cities(closed):
+    """T4. H0: the four metro cities have the same mean resolution time (one-way ANOVA).
+    The test has two degrees of freedom; the CSV holds the between-groups value, k - 1 = 3."""
+    groups = [closed.loc[closed["city"] == c, "resolution_hours"] for c in METRO_CITIES]
+    f_stat, p_value = stats.f_oneway(*groups)
+    df_between = len(METRO_CITIES) - 1
+    return float(f_stat), df_between, float(p_value)
+
+
+def test_chi_square_city_channel(closed):
+    """T5. H0: the channel mix does not depend on the city (chi-square test of independence)
+    on the closed tickets of the four metro cities."""
+    metro = closed[closed["city"].isin(METRO_CITIES)]
+    table = pd.crosstab(metro["city"], metro["channel"])
+    chi2, p_value, dof, _expected = stats.chi2_contingency(table)
+    return float(chi2), int(dof), float(p_value)
+
+
+def hypothesis_rows(closed, agents):
+    tests = [
+        ("T1", "one-sample t: mean resolution time of closed tickets = 24 hours (two-sided)",
+         test_one_sample(closed["resolution_hours"])),
+        ("T2", "two-sample t: weekday vs weekend mean resolution time (Welch SE, df = n1 + n2 - 2)",
+         test_weekday_weekend(closed)),
+        ("T3", "paired t: agents' hours_before - hours_after has mean 0 (30 agents)",
+         test_paired_agents(agents)),
+        ("T4", "one-way ANOVA: equal mean resolution time in Bengaluru, Delhi, Hyderabad, Mumbai "
+               "(df between groups)",
+         test_anova_cities(closed)),
+        ("T5", "chi-square test of independence: channel mix vs city (4 metro cities)",
+         test_chi_square_city_channel(closed)),
+    ]
+    rows = []
+    for test_id, description, (statistic, df, p_value) in tests:
+        # p-values are kept at full precision: several are far below 1e-6.
+        rows.append((test_id, description, round(float(statistic), DECIMALS), int(df), p_value,
+                     decision(p_value)))
+    return rows
+
+
+def write_hypothesis_tests(rows, path=HYPOTHESIS_PATH):
+    write_rows(rows, ["test_id", "description", "statistic", "df", "p_value", "decision"], path)
+
+
 # ================================================================ run
 
 def main():
@@ -181,7 +281,15 @@ def main():
     for key, value in clt.items():
         print(f"  {key}: {value}")
 
-    # Task 3 (hypothesis tests) and Task 4 (intervals and error rates) will be called from here.
+    # Task 3: five hypothesis tests at alpha = 0.05
+    agents = pd.read_csv(AGENTS_PATH)
+    tests = hypothesis_rows(closed, agents)
+    write_hypothesis_tests(tests)
+    print(f"Wrote {HYPOTHESIS_PATH}")
+    for test_id, _desc, statistic, df, p_value, result in tests:
+        print(f"  {test_id}: statistic={statistic} df={df} p={p_value:.3g} {result}")
+
+    # Task 4 (intervals and error rates) will be called from here.
 
 
 if __name__ == "__main__":
