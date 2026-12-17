@@ -1,0 +1,51 @@
+{
+  "chosen_outlier_rule": "iqr_1.5",
+  "outlier_rules": {
+    "iqr_1.0": {
+      "tickets_flagged": 254,
+      "threshold_hours": 50.9,
+      "share_of_closed_tickets_pct": 7.27,
+      "difference_vs_chosen_rule": 94
+    },
+    "iqr_1.5": {
+      "tickets_flagged": 160,
+      "threshold_hours": 59.9,
+      "share_of_closed_tickets_pct": 4.58,
+      "difference_vs_chosen_rule": 0
+    },
+    "iqr_3.0": {
+      "tickets_flagged": 34,
+      "threshold_hours": 86.9,
+      "share_of_closed_tickets_pct": 0.97,
+      "difference_vs_chosen_rule": -126
+    },
+    "zscore_3": {
+      "tickets_flagged": 64,
+      "threshold_hours": 76.18,
+      "share_of_closed_tickets_pct": 1.83,
+      "difference_vs_chosen_rule": -96
+    }
+  },
+  "error_tradeoff": {
+    "type_i_error_rate_n40": 0.0685,
+    "type_i_error_rate_n160": 0.0555,
+    "power_at_true_mean_28_n40": 0.26,
+    "power_at_true_mean_28_n160": 0.8915,
+    "type_ii_error_rate_n40": 0.74,
+    "type_ii_error_rate_n160": 0.1085,
+    "extra_tickets_to_review_per_study": 120,
+    "review_work_multiple": 4.0,
+    "extra_tickets_over_all_simulated_studies": 240000
+  },
+  "tests_detail": {
+    "t1_mean_hours": 26.07,
+    "t1_gap_vs_24_hours": 2.07,
+    "t2_weekday_tickets": 2539,
+    "t2_weekend_tickets": 953,
+    "t2_weekday_mean_hours": 25.83,
+    "t2_weekend_mean_hours": 26.69,
+    "t3_agents": 30,
+    "t3_mean_hours_saved_after_training": 2.47,
+    "t3_agents_who_got_faster": 24
+  }
+}

@@ -11,6 +11,7 @@ This file grows over four tasks:
   * Task 3: five hypothesis tests                          -> outputs/hypothesis_tests.csv
   * Task 4: confidence intervals and error rates           -> outputs/confidence_intervals.csv,
                                                              outputs/error_rates.csv
+  * README support: the derived numbers quoted in C-1, C-2 and C-4 -> outputs/part_c_summary.json
 
 Run from the repository root:  python part_c_stats.py
 """
@@ -30,6 +31,7 @@ AGENTS_PATH = os.path.join("data", "agents.csv")
 HYPOTHESIS_PATH = os.path.join("outputs", "hypothesis_tests.csv")
 CI_PATH = os.path.join("outputs", "confidence_intervals.csv")
 ERROR_RATES_PATH = os.path.join("outputs", "error_rates.csv")
+SUMMARY_PATH = os.path.join("outputs", "part_c_summary.json")
 
 IQR_MULTIPLIERS = [1.0, 1.5, 3.0]
 Z_THRESHOLD = 3
@@ -326,6 +328,73 @@ def write_error_rates(rows, path=ERROR_RATES_PATH):
     write_rows(rows, ["true_mean", "sample_size", "rejection_rate"], path)
 
 
+# ================================================================ README support numbers
+# Numbers the README answers quote that are not a column of the brief's files. They are written
+# here by code so that nothing in README.md is typed by hand.
+
+CHOSEN_OUTLIER_RULE = ("iqr", 1.5)    # the rule recommended in README C-4
+
+
+def part_c_summary(closed, agents, stats_, outlier_rows, error_rates):
+    hours = closed["resolution_hours"]
+    weekday = pd.to_datetime(closed["created_at"]).dt.dayofweek < 5
+    q1, q3 = stats_["q1"], stats_["q3"]
+    iqr = q3 - q1
+
+    # C-4: outlier rules, their thresholds in hours and how they compare with the chosen rule
+    counts = {(m, float(k)): c for m, k, c in outlier_rows}
+    chosen = counts[(CHOSEN_OUTLIER_RULE[0], float(CHOSEN_OUTLIER_RULE[1]))]
+    rules = {}
+    for method, k, count in outlier_rows:
+        if method == "iqr":
+            threshold = q3 + k * iqr
+        else:
+            threshold = stats_["mean"] + k * stats_["std_population"]
+        rules[f"{method}_{k}"] = {
+            "tickets_flagged": count,
+            "threshold_hours": round(float(threshold), 2),
+            "share_of_closed_tickets_pct": round(100 * count / len(hours), 2),
+            "difference_vs_chosen_rule": count - chosen,
+        }
+
+    # C-2: Type I error, power and Type II error from the simulated studies
+    rates = {(tm, n): r for tm, n, r in error_rates}
+    small, large = ERROR_RATE_SCENARIOS[0][1], ERROR_RATE_SCENARIOS[2][1]
+    error_tradeoff = {
+        "type_i_error_rate_n40": rates[(24, small)],
+        "type_i_error_rate_n160": rates[(24, large)],
+        "power_at_true_mean_28_n40": rates[(28, small)],
+        "power_at_true_mean_28_n160": rates[(28, large)],
+        "type_ii_error_rate_n40": round(1 - rates[(28, small)], 4),
+        "type_ii_error_rate_n160": round(1 - rates[(28, large)], 4),
+        "extra_tickets_to_review_per_study": large - small,
+        "review_work_multiple": large / small,
+        "extra_tickets_over_all_simulated_studies": (large - small) * ERROR_RATE_STUDIES,
+    }
+
+    # C-1: plain-language figures behind T2 and T3
+    d = agents["hours_before"] - agents["hours_after"]
+    tests_detail = {
+        "t1_mean_hours": round(float(hours.mean()), 2),
+        "t1_gap_vs_24_hours": round(float(hours.mean() - H0_MEAN_HOURS), 2),
+        "t2_weekday_tickets": int(weekday.sum()),
+        "t2_weekend_tickets": int((~weekday).sum()),
+        "t2_weekday_mean_hours": round(float(hours[weekday].mean()), 2),
+        "t2_weekend_mean_hours": round(float(hours[~weekday].mean()), 2),
+        "t3_agents": int(len(d)),
+        "t3_mean_hours_saved_after_training": round(float(d.mean()), 2),
+        "t3_agents_who_got_faster": int((d > 0).sum()),
+    }
+    return {"chosen_outlier_rule": f"{CHOSEN_OUTLIER_RULE[0]}_{CHOSEN_OUTLIER_RULE[1]}",
+            "outlier_rules": rules, "error_tradeoff": error_tradeoff, "tests_detail": tests_detail}
+
+
+def write_summary(summary, path=SUMMARY_PATH):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+
+
 # ================================================================ run
 
 def main():
@@ -381,6 +450,10 @@ def main():
     for true_mean, n, rate in error_rates:
         kind = "Type I error rate" if true_mean == H0_MEAN_HOURS else "power"
         print(f"  true mean {true_mean}, n={n}: rejection rate {rate} ({kind})")
+
+    # README support numbers (C-1, C-2, C-4)
+    write_summary(part_c_summary(closed, agents, stats, outlier_rows, error_rates))
+    print(f"Wrote {SUMMARY_PATH}")
 
 
 if __name__ == "__main__":

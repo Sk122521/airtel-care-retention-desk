@@ -1,0 +1,5 @@
+{
+  "chart_city_bar": "Hyderabad is slowest at 30.1 h on average, 6.6 h more than Bengaluru",
+  "chart_resolution_hist": "Median 21.9 h, but a long right tail (mean 26.1 h, skew 2.06)",
+  "chart_corr_heatmap": "Strongest link to churn: retention_offer_declined (r = 0.82)"
+}

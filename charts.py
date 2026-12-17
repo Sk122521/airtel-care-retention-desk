@@ -1,19 +1,41 @@
+"""Part C, Task 5: the chart contract.
+
+Three functions that each RETURN a matplotlib Figure. Nothing is ever saved or shown: the brief
+accepts no image files, and the charts are checked only by the assertions in tests/test_charts.py.
+Every title states the chart's finding with a number computed from the data (never typed).
+
+  chart_city_bar(tickets)        mean resolution hours of the four metro cities, as bars
+  chart_resolution_hist(tickets) the distribution of resolution_hours
+  chart_corr_heatmap(features)   the correlation matrix of outputs/subscriber_features.csv
+
+Running this file (python charts.py) builds the three figures in memory and writes only their
+titles, the findings quoted in README C-3, to outputs/chart_titles.json. No image is saved.
+"""
+import json
+import os
+
 import matplotlib
 
-matplotlib.use("Agg")                
-import matplotlib.pyplot as plt      
+matplotlib.use("Agg")                     # draw off-screen: no window, no file
+import matplotlib.pyplot as plt           # noqa: E402  (must come after matplotlib.use)
+import pandas as pd                       # noqa: E402
+
+TICKETS_PATH = os.path.join("data", "clean", "tickets.csv")
+FEATURES_PATH = os.path.join("outputs", "subscriber_features.csv")
+TITLES_PATH = os.path.join("outputs", "chart_titles.json")
 
 METRO_CITIES = ["Bengaluru", "Delhi", "Hyderabad", "Mumbai"]
 HIST_BINS = 30
 
 
 def _closed_hours(tickets):
-  
+    """resolution_hours of the closed tickets (open tickets have no value yet)."""
     return tickets["resolution_hours"].dropna()
 
 
 def chart_city_bar(tickets):
-    
+    """Mean resolution hours of the four metro cities as bars.
+    The y-axis starts at 0 so bar lengths are honest, and there is no legend (one series only)."""
     closed = tickets[tickets["resolution_hours"].notna()]
     means = (closed[closed["city"].isin(METRO_CITIES)]
              .groupby("city")["resolution_hours"].mean()
@@ -33,7 +55,7 @@ def chart_city_bar(tickets):
 
 
 def chart_resolution_hist(tickets):
-   
+    """Histogram of resolution_hours: most tickets close quickly, a long tail runs right."""
     hours = _closed_hours(tickets)
 
     fig, ax = plt.subplots(figsize=(7, 4.5))
@@ -47,7 +69,8 @@ def chart_resolution_hist(tickets):
 
 
 def chart_corr_heatmap(features):
-    
+    """Correlation matrix of the numeric columns of the feature table, from -1 to +1.
+    The title names the feature most strongly correlated with churned."""
     corr = features.select_dtypes("number").corr()
     churn_links = corr["churned"].drop("churned")
     strongest = churn_links.abs().idxmax()
@@ -67,3 +90,26 @@ def chart_corr_heatmap(features):
     ax.set_title(f"Strongest link to churn: {strongest} (r = {churn_links[strongest]:.2f})")
     fig.tight_layout()
     return fig
+
+
+def main():
+    """Write the three chart titles (text only) for README C-3. Every figure is closed unsaved."""
+    tickets = pd.read_csv(TICKETS_PATH)
+    features = pd.read_csv(FEATURES_PATH)
+    titles = {}
+    for name, build, data in [("chart_city_bar", chart_city_bar, tickets),
+                              ("chart_resolution_hist", chart_resolution_hist, tickets),
+                              ("chart_corr_heatmap", chart_corr_heatmap, features)]:
+        fig = build(data)
+        titles[name] = fig.axes[0].get_title()
+        plt.close(fig)
+    os.makedirs(os.path.dirname(TITLES_PATH), exist_ok=True)
+    with open(TITLES_PATH, "w", encoding="utf-8") as f:
+        json.dump(titles, f, indent=2)
+    print(f"Wrote {TITLES_PATH}")
+    for name, title in titles.items():
+        print(f"  {name}: {title}")
+
+
+if __name__ == "__main__":
+    main()

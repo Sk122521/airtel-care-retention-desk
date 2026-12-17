@@ -2,37 +2,39 @@
 
 A capstone that builds and evaluates a churn model and a grounded care assistant for a telecom care team, with measured outcomes and documented trade-offs. Every number below is written by committed code into a committed file under `outputs/`.
 
-> **Note:** All data is synthetic, produced by `generate_data.py`; no real subscriber, ticket, plan or policy is used. The paginated ticket service is replaced by `mock_api.py`, and the language and embedding models by `mock_llm.py`. Everything runs offline with no API key.
+All data is synthetic, produced by `generate_data.py`; no real subscriber, ticket, plan or policy is used. The paginated ticket service is replaced by `mock_api.py`, and the language and embedding models by `mock_llm.py`. Everything runs offline with no API key.
 
----
+## How to run
 
-## How to Run
+Run every command from the repository root, in this order. Python 3.12 or newer is required.
 
-Run every command from the repository root, in this order. **Python 3.12 or newer** is required.
-
-```bash
+```
 python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
 # Part A: ingest, validate and clean
-python generate_data.py      # prints 2450 3582 8 30 16 40 14 and writes the eight files in data/
-python part_a_ingest.py      # fetches the tickets -> outputs/ingest_report.json
-python part_a_clean.py       # audit, clean files, rejected rows, clean log, imputation experiment
-python schema_check.py       # validates raw and clean records -> outputs/validation_report.csv
+python generate_data.py          # prints 2450 3582 8 30 16 40 14 and writes the eight files in data/
+python part_a_ingest.py          # fetches the tickets -> outputs/ingest_report.json
+python part_a_clean.py           # audit, clean files, rejected rows, clean log, imputation experiment
+python schema_check.py           # validates raw and clean records -> outputs/validation_report.csv
 
 # Part B: relational layer and SQL answers
-python build_db.py           # builds data/care.db (not committed), db_counts.csv, constraint_tests.csv
-python run_queries.py        # runs the nine queries in queries.sql -> outputs/sql_<name>.csv
-python part_b_reconcile.py   # subscriber_features.csv, pandas/DuckDB reconciliation, q01 count, timings
-```
+python build_db.py               # builds data/care.db (not committed), db_counts.csv, constraint_tests.csv
+python run_queries.py            # runs the nine queries in queries.sql -> outputs/sql_<name>.csv
+python part_b_reconcile.py       # subscriber_features.csv, pandas/DuckDB reconciliation, q01 count, timings
 
----
+# Part C: statistical evidence
+python part_c_stats.py           # descriptives, outliers, sampling, CLT, five tests, intervals, error rates
+python charts.py                 # writes the three chart titles to outputs/chart_titles.json (no image is saved)
+python -m pytest -q tests/test_charts.py > outputs/pytest_charts.txt
+# Windows PowerShell: python -m pytest -q tests/test_charts.py | Out-File -Encoding utf8 outputs/pytest_charts.txt
+```
 
 ## Part A: Ingest, Validate and Clean
 
 | Output file | What it shows |
-| :--- | :--- |
+| --- | --- |
 | `outputs/ingest_report.json` | 3,594 rows fetched in 83 calls, 12 repeated tickets removed (3,582 unique), 9 rate-limited calls and 1 timeout retried, 19 simulated seconds of waiting, a missing token answered 401 and not retried |
 | `outputs/audit_report.csv` | The 14 problems found in the raw subscriber export (2,450 rows) |
 | `outputs/validation_report.csv` | 1,255 raw rows break at least one schema rule; 0 clean rows do |
@@ -44,60 +46,158 @@ python part_b_reconcile.py   # subscriber_features.csv, pandas/DuckDB reconcilia
 
 ### A-1. The three audit findings that would distort a churn model most
 
-The three findings that would distort a churn model most all come from `outputs/audit_report.csv`:
-
-1. **Unusable tenure values (96 rows):** `missing_tenure_months` is 90 and `tenure_out_of_range` is 6 (values such as `999` and `−4`). Tenure is one of the strongest churn signals, so dropping those rows would bias the sample, and keeping a value like `999` would drag the model's tenure effect.
-2. **Fragmented contract categories:** `contract_distinct_raw` is 13 for only three real contract types, so encoding contract as it arrives would split one contract type into several fake categories and dilute one of the strongest predictors.
-3. **Duplicate subscriber records (50 rows):** `exact_duplicate_rows` is 30 and `key_duplicate_rows_after_exact` is 20. 50 subscribers would be counted twice, the 20 stale copies carry older, higher charges, and a duplicate could land in both the training and the test split and inflate the measured performance.
+The three findings that would distort a churn model most all come from `outputs/audit_report.csv`. First, tenure is unusable on 96 rows: `missing_tenure_months` is 90 and `tenure_out_of_range` is 6 (values such as 999 and −4). Tenure is one of the strongest churn signals, so dropping those rows would bias the sample, and keeping a value like 999 would drag the model's tenure effect. Second, `contract_distinct_raw` is 13 for only three real contract types, so encoding contract as it arrives would split one contract type into several fake categories and dilute one of the strongest predictors. Third, `exact_duplicate_rows` is 30 and `key_duplicate_rows_after_exact` is 20: 50 subscribers would be counted twice, the 20 stale copies carry older, higher charges, and a duplicate could land in both the training and the test split and inflate the measured performance.
 
 ### A-2. Trade-off: how to fill missing monthly charges
 
-I fill a missing or invalid `monthly_charges_inr` with the median charge of the same plan (`plan_median`). On 200 known charges hidden at random (`random.Random(7)`), `plan_median` misses the true charge by **INR 50.25** on average, against **INR 187.15** for the global median and **INR 194.38** for the global mean (`outputs/imputation_experiment.csv`). A wrong choice would therefore have cost **INR 136.90** (global median) to **INR 144.13** (global mean) of extra error per subscriber, or **INR 9,309.20** to **INR 9,800.84** of extra error across the 68 charges that were actually imputed (`outputs/imputation_cost.json`).
-
-Plan median wins because a subscriber's charge is set mainly by their plan price. The rejected global median would be the better choice when `plan_id` itself is missing or unreliable, or for a plan with only a handful of subscribers, where a plan median rests on too few values to be stable.
-
----
+I fill a missing or invalid `monthly_charges_inr` with the **median charge of the same plan** (`plan_median`). On 200 known charges hidden at random (`random.Random(7)`), plan_median misses the true charge by INR 50.25 on average, against INR 187.15 for the global median and INR 194.38 for the global mean (`outputs/imputation_experiment.csv`). A wrong choice would therefore have cost INR 136.90 (global median) to INR 144.13 (global mean) of extra error per subscriber, or INR 9,309.20 to INR 9,800.84 of extra error across the 68 charges that were actually imputed (`outputs/imputation_cost.json`). Plan median wins because a subscriber's charge is set mainly by their plan price. The rejected global median would be the better choice when `plan_id` itself is missing or unreliable, or for a plan with only a handful of subscribers, where a plan median rests on too few values to be stable.
 
 ## Part B: Relational Layer and SQL Answers
 
 | Output file | What it shows |
-| :--- | :--- |
+| --- | --- |
 | `outputs/db_counts.csv` | Rows loaded into `data/care.db`: plans 8, subscribers 2,388, agents 30, tickets 3,568, monthly_usage 14,328 |
 | `outputs/constraint_tests.csv` | Five bad inserts rejected with SQLite's own messages, and the defaults check `country=India;support_calls_30d=0` |
 | `outputs/sql_q01_filter.csv` ... `outputs/sql_q09_features.csv` | The answers to the nine named queries in `queries.sql` |
 | `outputs/subscriber_features.csv` | The feature table Part D trains on: 2,388 subscribers, 15 columns, 331 churners |
-| `outputs/sql_pandas_reconciliation.csv` | `q02`, `q03`, `q05`, `q07` and `q08` recomputed in pandas and `q07` in DuckDB: all 6 match the SQL answers |
-| `outputs/q01_unpaged_rows.txt` | The `q01` filter matches 31 subscribers before `LIMIT 10 OFFSET 5` |
-| `outputs/engine_comparison.csv` | Seconds for `q07` and `q08` in SQLite, pandas and DuckDB (median of 5 runs) |
+| `outputs/sql_pandas_reconciliation.csv` | q02, q03, q05, q07 and q08 recomputed in pandas and q07 in DuckDB: all 6 match the SQL answers |
+| `outputs/q01_unpaged_rows.txt` | The q01 filter matches 31 subscribers before `LIMIT 10 OFFSET 5` |
+| `outputs/engine_comparison.csv` | Seconds for q07 and q08 in SQLite, pandas and DuckDB (median of 5 runs) |
 
 ### B-1. Trade-off: which engine for a nightly job, and UNION against UNION ALL
 
-For a nightly job on 100 million rows I would use DuckDB. My measured times are honest but small-scale (`outputs/engine_comparison.csv`): `q07` took 0.006419 s in SQLite, 0.005133 s in pandas and 0.007314 s in DuckDB, and `q08` took 0.018673 s in SQLite, 0.235612 s in pandas and 0.009426 s in DuckDB. They come from a table of 2,388 subscribers and 14,328 usage rows, where every engine finishes in well under a second and start-up overhead is a large share of each time, so they do not prove which engine scales. The choice rests on how each engine is built: DuckDB stores data by column, uses all CPU cores and can work through data larger than memory, with the same SQL I already wrote; SQLite reads row by row on one core and is built for small transactional work; pandas must hold all 100 million rows in memory and runs most operations on one core, and its `q08` (groupby + rolling) was already the slowest here.
+For a nightly job on 100 million rows I would use **DuckDB**. My measured times are honest but small-scale (`outputs/engine_comparison.csv`): q07 took 0.006419 s in SQLite, 0.005133 s in pandas and 0.007314 s in DuckDB, and q08 took 0.018673 s in SQLite, 0.235612 s in pandas and 0.009426 s in DuckDB. They come from a table of 2,388 subscribers and 14,328 usage rows, where every engine finishes in well under a second and start-up overhead is a large share of each time, so they do not prove which engine scales. The choice rests on how each engine is built: DuckDB stores data by column, uses all CPU cores and can work through data larger than memory, with the same SQL I already wrote; SQLite reads row by row on one core and is built for small transactional work; pandas must hold all 100 million rows in memory and runs most operations on one core, and its q08 (`groupby` + `rolling`) was already the slowest here.
 
-In `q05` (`outputs/sql_q05_set_operations.csv`), `UNION ALL` counts 1,501 while `UNION` counts 1,261. The gap of 240 is exactly `n_intersect`: subscribers who raised both a billing and a router ticket, counted once per list by `UNION ALL` and once in total by `UNION`. `UNION ALL` is the right choice when each membership counts on its own, for example sizing the billing queue and the router queue separately, and it is cheaper because it skips de-duplication. `UNION` is the right choice when counting people, for example how many distinct subscribers the care team would have to call.
+In q05 (`outputs/sql_q05_set_operations.csv`), UNION ALL counts 1,501 while UNION counts 1,261. The gap of 240 is exactly `n_intersect`: subscribers who raised both a billing and a router ticket, counted once per list by UNION ALL and once in total by UNION. UNION ALL is the right choice when each membership counts on its own, for example sizing the billing queue and the router queue separately, and it is cheaper because it skips de-duplication. UNION is the right choice when counting people, for example how many distinct subscribers the care team would have to call.
 
 ### B-2. What each constraint prevented
 
-* **`fk_unknown_plan`** blocks a subscriber saved with a plan code that does not exist (a typo such as `P99`). Without it the subscriber would vanish from every query that joins plans with an `INNER JOIN`, including the `q02` plan summary and the `q09` feature table, so they would never be scored by the churn model.
-* **`pk_duplicate`** blocks the same subscriber being loaded twice, for example by re-running an import. Without it every count and churn rate would double-count that customer, and the copies could fall on both sides of Part D's train/test split.
-* **`unique_phone`** blocks two accounts sharing one phone number, usually a copy-paste error. Without it retention calls and SMS messages, such as porting codes, would reach the wrong customer.
-* **`not_null_name`** blocks a subscriber saved without a name from a half-filled form. Without it care agents could not address or verify the customer, and rows on the call list would be unusable.
-* **`fk_unknown_subscriber`** blocks a ticket logged against a subscriber who does not exist. Without it orphan tickets would inflate ticket counts and resolution statistics in Part C while never reaching any customer's features or follow-up.
+- **`fk_unknown_plan`** blocks a subscriber saved with a plan code that does not exist (a typo such as P99). Without it the subscriber would vanish from every query that joins `plans` with an INNER JOIN, including the q02 plan summary and the q09 feature table, so they would never be scored by the churn model.
+- **`pk_duplicate`** blocks the same subscriber being loaded twice, for example by re-running an import. Without it every count and churn rate would double-count that customer, and the copies could fall on both sides of Part D's train/test split.
+- **`unique_phone`** blocks two accounts sharing one phone number, usually a copy-paste error. Without it retention calls and SMS messages, such as porting codes, would reach the wrong customer.
+- **`not_null_name`** blocks a subscriber saved without a name from a half-filled form. Without it care agents could not address or verify the customer, and rows on the call list would be unusable.
+- **`fk_unknown_subscriber`** blocks a ticket logged against a subscriber who does not exist. Without it orphan tickets would inflate ticket counts and resolution statistics in Part C while never reaching any customer's features or follow-up.
 
----
+## Part C: Statistical Evidence
+
+All statistics use the 3,492 closed tickets (a non-empty `resolution_hours`) of `data/clean/tickets.csv`, in file order.
+
+| Output file | What it shows |
+| --- | --- |
+| `outputs/descriptives.csv` | Mean 26.0651 h, median 21.9 h, skew 2.0574: most tickets close quickly, a long tail of slow ones pulls the mean up |
+| `outputs/outliers.csv` | Slow tickets flagged by the IQR rule at 1.0, 1.5 and 3.0 (254, 160, 34) and by the z-score rule at 3 (64) |
+| `outputs/sampling.csv` | A convenience sample is badly biased (mean off by 2.9361 h, city mix off by 0.8276); random and stratified samples are close |
+| `outputs/clt.json` | Averages of 50 tickets spread by 2.4345 h against the predicted 2.3624 h, and are nearly symmetric (skew 0.5184) |
+| `outputs/hypothesis_tests.csv` | The five tests T1 to T5 with statistic, degrees of freedom, p-value and decision |
+| `outputs/confidence_intervals.csv` | 95% intervals for the mean resolution time of the four metro cities |
+| `outputs/error_rates.csv` | How often the one-sample t-test rejects in 2,000 simulated studies per scenario |
+| `outputs/part_c_summary.json` | Numbers derived for the answers below (outlier thresholds, error trade-off, test details) |
+| `outputs/chart_titles.json` | The finding stated in each chart's title |
+| `outputs/pytest_charts.txt` | The six chart-contract tests in `tests/test_charts.py`: 6 passed |
+
+### C-1. The five hypothesis tests
+
+All five tests use alpha = 0.05; the numbers come from `outputs/hypothesis_tests.csv`, with plain-language figures from `outputs/part_c_summary.json` and `outputs/confidence_intervals.csv`.
+
+**T1. One-sample t-test: is the mean resolution time 24 hours?**
+- H0: the mean resolution time of closed tickets is 24 hours. H1: it is not 24 hours (two-sided).
+- Why this test: one group of numeric values compared with a fixed target; the population standard deviation is unknown, so a t-test rather than a z-test, and there is no second group or pairing.
+- Result: t = 7.3042, df = 3491, p = 3.4e-13, so reject H0.
+- In plain words: tickets take 26.07 hours on average, 2.07 hours longer than the 24-hour promise, and that gap is not chance.
+
+**T2. Two-sample t-test: do weekday and weekend tickets take equally long?**
+- H0: weekday and weekend tickets have the same mean resolution time. H1: the means differ (two-sided).
+- Why this test: a numeric outcome in two independent groups (a ticket is either a weekday or a weekend ticket, never both), so a two-sample test and not a paired one; only two groups, so no ANOVA. The Welch standard error allows the groups of 2,539 and 953 tickets to have different spreads, with df = n1 + n2 − 2 as the brief specifies.
+- Result: t = −1.3413, df = 3490, p = 0.18, so fail to reject H0.
+- In plain words: weekend tickets (26.69 hours on average) and weekday tickets (25.83 hours) take about the same time; the difference is small enough to be chance.
+
+**T3. Paired t-test: did the care-playbook training change agents' resolution times?**
+- H0: the mean of hours_before − hours_after over the 30 agents is 0. H1: it is not 0 (two-sided).
+- Why this test: the same 30 agents are measured before and after, so the two lists are paired. Testing each agent's own difference removes the large differences between fast and slow agents; an independent two-sample test would ignore the pairing and could miss the change.
+- Result: t = 4.819, df = 29, p = 4.2e-05, so reject H0.
+- In plain words: after the training agents resolve tickets 2.47 hours faster on average, and 24 of the 30 agents got faster; this is very unlikely to be chance, although without a comparison group it shows a change, not that the training alone caused it.
+
+**T4. One-way ANOVA: do the four metro cities resolve tickets equally fast?**
+- H0: Bengaluru, Delhi, Hyderabad and Mumbai have the same mean resolution time. H1: at least one city's mean differs.
+- Why this test: a numeric outcome in more than two independent groups. ANOVA asks the question once at the 5% level; running a separate t-test for every pair of cities would raise the overall chance of a false alarm well above 5%.
+- Result: F = 12.3812, df = 3 (between groups), p = 5.0e-08, so reject H0.
+- In plain words: the four cities do not resolve tickets equally fast; Hyderabad averages 30.1239 hours against Bengaluru's 23.5468 hours.
+
+**T5. Chi-square test of independence: does the channel mix depend on the city?**
+- H0: city and channel (app, call, store) are independent for the closed tickets of the four metro cities. H1: the channel mix depends on the city.
+- Why this test: both variables are categorical, so there is no mean to compare; the test compares the counts in a city × channel table with the counts expected if city made no difference.
+- Result: chi-square = 42.3908, df = 6, p = 1.5e-07, so reject H0.
+- In plain words: customers in different cities use the app, phone calls and stores in different proportions, so channel staffing should be planned city by city.
+
+### C-2. Trade-off: Type I error, power and the cost of larger studies
+
+From `outputs/error_rates.csv` (2,000 simulated studies per scenario, a one-sample t-test of H0: mean = 24 at the 5% level) and `outputs/part_c_summary.json`:
+
+- **Type I error rate** (the true mean is 24, so every rejection is a false alarm): 0.0685 with 40 tickets per study and 0.0555 with 160. Both sit close to the chosen 5%, slightly above it because resolution times are strongly skewed (skew 2.0574) and small samples of skewed data do not quite follow the t curve; the larger study is closer to 5%.
+- **Power** at a true mean of 28 hours (H0 is false, so every rejection is correct): 0.26 with 40 tickets and 0.8915 with 160. The Type II error rate, a real 4-hour slowdown that goes unnoticed, falls from 0.74 to 0.1085.
+- **Cost**: moving from 40 to 160 tickets per study means 120 extra tickets to review in every study, 4 times the review work.
+- **Choice**: I would use 160 tickets per study. A 40-ticket study misses a real 4-hour slowdown about three times in four, while 160 tickets catch it in about nine studies out of ten; the false-alarm rate is similar either way.
+
+### C-3. The three charts
+
+The titles below are written by `python charts.py` to `outputs/chart_titles.json`; `tests/test_charts.py` checks that each contains a number.
+
+| Chart | Audience | Message (the chart's title) | Why this chart type fits |
+| --- | --- | --- | --- |
+| `chart_city_bar` | Care managers and leadership deciding where to send help | "Hyderabad is slowest at 30.1 h on average, 6.6 h more than Bengaluru" | Bars compare one number across a few categories; starting the axis at 0 keeps bar lengths proportional, so the gap is not exaggerated, and a single series needs no legend |
+| `chart_resolution_hist` | Care analysts and team leads setting service targets | "Median 21.9 h, but a long right tail (mean 26.1 h, skew 2.06)" | A histogram shows the whole shape of the distribution: the long tail that pulls the mean above the median and that a single average would hide |
+| `chart_corr_heatmap` | Data scientists before building the churn model | "Strongest link to churn: retention_offer_declined (r = 0.82)" | A heatmap shows every pairwise correlation at once and its colours make strong links stand out; this one is suspiciously strong for a column recorded during the cancellation process, an early warning of the leakage tested in Part D |
+
+### C-4. Trade-off: which rule should send slow tickets for manual review?
+
+I would use the **IQR rule at 1.5**: it flags every closed ticket that took more than 59.9 hours, which sends 160 tickets (4.58% of closed tickets) for manual review (`outputs/outliers.csv`, `outputs/part_c_summary.json`). It is built from the quartiles, so the slow tail itself does not move the threshold; the z-score rule assumes a symmetric bell shape that a skew of 2.0574 breaks, and its mean and standard deviation are pulled upward by the very tickets it is meant to catch.
+
+- **A stricter rule**, IQR at 3.0 (more than 86.9 hours), sends only 34 tickets: 126 fewer reviews, but it misses tickets that took between 59.9 and 86.9 hours, still far longer than the median of 21.9 hours.
+- **A looser rule**, IQR at 1.0 (more than 50.9 hours), sends 254 tickets: 94 more reviews (7.27% of closed tickets), adding workload for tickets that are only moderately slow.
+- **The z-score rule at 3** (more than 76.18 hours) sends 64 tickets, 96 fewer than the chosen rule, for the reason above.
 
 ## Trade-off ledger
 
 | Answer | Alternatives compared | Measured numbers and file | Choice | What it costs |
-| :--- | :--- | :--- | :--- | :--- |
-| **A-2** | Fill missing charges with the global mean, the global median or the plan median | MAE INR 194.38 / 187.15 / 50.25 (`outputs/imputation_experiment.csv`); extra error INR 136.90 to 144.13 per subscriber with a global fill (`outputs/imputation_cost.json`) | Plan median | Relies on `plan_id` being correct; a plan with few subscribers gives an unstable median; the medians must be recomputed when plan prices change |
-| **B-1** | SQLite, pandas and DuckDB for `q07` and `q08`; `UNION` against `UNION ALL` | `q08` in 0.018673 s / 0.235612 s / 0.009426 s (`outputs/engine_comparison.csv`); `UNION ALL` 1,501 against `UNION` 1,261 (`outputs/sql_q05_set_operations.csv`) | DuckDB for the nightly job; `UNION` to count distinct subscribers | A second engine to install and maintain, with no measurable gain at today's small size; `UNION` pays for a de-duplication step that `UNION ALL` skips |
+| --- | --- | --- | --- | --- |
+| A-2 | Fill missing charges with the global mean, the global median or the plan median | MAE INR 194.38 / 187.15 / 50.25 (`outputs/imputation_experiment.csv`); extra error INR 136.90 to 144.13 per subscriber with a global fill (`outputs/imputation_cost.json`) | Plan median | Relies on `plan_id` being correct; a plan with few subscribers gives an unstable median; the medians must be recomputed when plan prices change |
+| B-1 | SQLite, pandas and DuckDB for q07 and q08; UNION against UNION ALL | q08 in 0.018673 s / 0.235612 s / 0.009426 s (`outputs/engine_comparison.csv`); UNION ALL 1,501 against UNION 1,261 (`outputs/sql_q05_set_operations.csv`) | DuckDB for the nightly job; UNION to count distinct subscribers | A second engine to install and maintain, with no measurable gain at today's small size; UNION pays for a de-duplication step that UNION ALL skips |
+| C-2 | Studies of 40 against 160 tickets | Type I error 0.0685 against 0.0555, power at a true mean of 28 h 0.26 against 0.8915 (`outputs/error_rates.csv`); 120 extra tickets per study (`outputs/part_c_summary.json`) | 160 tickets per study | 4 times the review work in every study |
+| C-4 | IQR rule at 1.0, 1.5 and 3.0; z-score rule at 3 | 254 / 160 / 34 / 64 tickets flagged (`outputs/outliers.csv`); thresholds 50.9 / 59.9 / 86.9 / 76.18 h (`outputs/part_c_summary.json`) | IQR at 1.5 (more than 59.9 h) | 160 manual reviews (4.58% of closed tickets); tickets between 50.9 and 59.9 h, which the looser rule would catch, are not reviewed |
 
 ## Assumptions
 
 Where the brief left a detail open, these choices were made.
 
-### Part A
+**Part A**
 
-* `fetch_all()` returns the rows exactly as delivered (3,594) together with its stats; repeated `ticket_id` values are removed by a separate `drop_duplicate_tickets()`, and the report shows both counts.
 
+- `fetch_all()` returns the rows exactly as delivered (3,594) together with its stats; repeated `ticket_id` values are removed by a separate `drop_duplicate_tickets()`, and the report shows both counts.
+- The missing-token check goes through the same page-handling function as `fetch_all()`; "retried" is measured from the mock service's own call counter.
+- Validation runs as its own command (`python schema_check.py`) after `part_a_clean.py`, because its clean stage needs the cleaned file.
+- `created_at` is parsed and written back in its original ISO form (`2026-08-02T08:01:00`).
+- Boolean columns in CSV files are written as `True`/`False`; JSON files use `true`/`false`.
+- The tenure and support-call medians used for imputation are whole numbers (30 and 1), so the integer columns stay integers without rounding.
+- `outputs/imputation_cost.json` is an extra file, not named in the brief, so that the rupee cost quoted in A-2 is written by code rather than typed by hand.
+
+**Part B**
+
+- `autopay` is stored as 1 (Yes) and 0 (No); an empty `signup_date`, `cancellation_reason` or open-ticket `resolution_hours` is stored as NULL.
+- The primary-key columns are also declared NOT NULL, because SQLite would otherwise accept a NULL text key.
+- `data/care.db` is rebuilt from scratch on every run of `build_db.py`; every test insert in the constraint tests is rolled back, and the script checks that the table counts are unchanged afterwards.
+- In q09 the usage CTE is joined with an INNER JOIN (every clean subscriber has six months of usage); the plans join is the required INNER JOIN and the two ticket CTEs use the two LEFT JOINs.
+- Besides the three columns the brief requires to be rounded, the q02 and q07 averages are rounded to 2 decimals for readability, which the brief allows.
+- `outputs/subscriber_features.csv` is copied from `outputs/sql_q09_features.csv` by `part_b_reconcile.py`, never by hand.
+- Each timing in `outputs/engine_comparison.csv` is the median of 5 runs; the seconds change from run to run and are informational only.
+
+**Part C**
+
+- All Part C statistics use the closed tickets in the row order of `data/clean/tickets.csv`; that order is never changed, because the samples and simulations depend on it.
+- Weekday tickets are those created Monday to Friday, taken from `created_at`.
+- `empirical_sd_of_means` in `outputs/clt.json` is the sample standard deviation (n − 1) of the 500 sample means.
+- In `outputs/hypothesis_tests.csv` the T4 row holds the between-groups degrees of freedom (3), as the brief asks; p-values are kept at full precision because several are far below 1e-6.
+- Each simulated study in `outputs/error_rates.csv` draws its sample with one `rng.choice` call, from a generator `np.random.default_rng(11)` created afresh for each scenario.
+- "Extra tickets to review" in C-2 is read per study: 160 − 40 = 120 (over all 2,000 simulated studies it would be 240,000).
+- The correlation heatmap uses every numeric column of `outputs/subscriber_features.csv`, including `retention_offer_declined`, so that the suspicious link is visible before Part D.
+- `outputs/part_c_summary.json` and `outputs/chart_titles.json` are extra files, not named in the brief, so that every number in C-1 to C-4 is written by code; `python charts.py` saves no image.
+- The pytest output is saved as UTF-8 text.
