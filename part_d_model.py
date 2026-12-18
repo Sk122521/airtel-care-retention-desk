@@ -12,7 +12,9 @@ This file grows over six tasks:
   * Task 2: hunt for leakage                        -> outputs/leakage_scan.csv,
                                                        outputs/leakage_model_comparison.csv
   * Task 3: compare 16 model families               -> outputs/model_comparison.csv
-  * Task 4: handle the class imbalance three ways   (added later)
+  * Task 4: handle the class imbalance three ways   -> outputs/imbalance_comparison.csv,
+                                                       smote_train_rows / smote_train_churners
+                                                       in outputs/split_and_baseline.json
   * Task 5: choose the outreach threshold by rupees (added later)
   * Task 6: read the model and score everyone       (added later)
 
@@ -23,10 +25,12 @@ import os
 
 import numpy as np
 import pandas as pd
+from imblearn.over_sampling import SMOTE
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, recall_score, roc_auc_score
+from sklearn.metrics import (accuracy_score, f1_score, precision_score, recall_score,
+                             roc_auc_score)
 from sklearn.model_selection import StratifiedKFold, cross_validate, train_test_split
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import make_pipeline
@@ -38,6 +42,7 @@ SPLIT_BASELINE_PATH = os.path.join("outputs", "split_and_baseline.json")
 LEAKAGE_SCAN_PATH = os.path.join("outputs", "leakage_scan.csv")
 LEAKAGE_MODELS_PATH = os.path.join("outputs", "leakage_model_comparison.csv")
 MODEL_COMPARISON_PATH = os.path.join("outputs", "model_comparison.csv")
+IMBALANCE_PATH = os.path.join("outputs", "imbalance_comparison.csv")
 
 SEED = 42                     # every random choice in Part D
 TEST_SIZE = 0.2
@@ -236,6 +241,54 @@ def compare_models(X_train, y_train):
     return pd.DataFrame(rows, columns=MODEL_COMPARISON_COLUMNS)
 
 
+# ================================================================ Task 4: handle the imbalance
+
+def fit_preprocessing(X_train, X_test):
+    """Fit the median imputer and the scaler on the TRAINING rows only, then transform both sets.
+    The test rows are transformed with what was learned from the training rows, never refitted."""
+    imputer = SimpleImputer(strategy="median").fit(X_train)
+    scaler = StandardScaler().fit(imputer.transform(X_train))
+    return scaler.transform(imputer.transform(X_train)), scaler.transform(imputer.transform(X_test))
+
+
+def score_at_default_cutoff(model, X_test_scaled, y_test):
+    """Accuracy, precision, recall and F1 at the default 0.5 cut-off (model.predict), plus
+    ROC-AUC from the predicted probabilities."""
+    predicted = model.predict(X_test_scaled)
+    probability = model.predict_proba(X_test_scaled)[:, 1]
+    return {
+        "accuracy": round(float(accuracy_score(y_test, predicted)), DECIMALS),
+        "precision": round(float(precision_score(y_test, predicted, zero_division=0)), DECIMALS),
+        "recall": round(float(recall_score(y_test, predicted, zero_division=0)), DECIMALS),
+        "f1": round(float(f1_score(y_test, predicted, zero_division=0)), DECIMALS),
+        "roc_auc": round(float(roc_auc_score(y_test, probability)), DECIMALS),
+    }
+
+
+def imbalance_comparison(X_train, X_test, y_train, y_test):
+    """Logistic regression three ways, all scored on the same 478 test rows:
+      none                   no correction for the 13.9% churn rate
+      class_weight_balanced  mistakes on the rare class (churners) cost more during training
+      smote                  synthetic churners are added to the SCALED TRAINING rows only
+                             (SMOTE(random_state=42).fit_resample); the test rows are never resampled
+    Returns (results DataFrame, smote_counts dict)."""
+    X_train_scaled, X_test_scaled = fit_preprocessing(X_train, X_test)
+
+    none = logistic_regression().fit(X_train_scaled, y_train)
+    balanced = LogisticRegression(max_iter=1000, random_state=SEED,
+                                  class_weight="balanced").fit(X_train_scaled, y_train)
+    X_smote, y_smote = SMOTE(random_state=SEED).fit_resample(X_train_scaled, y_train)
+    smote = logistic_regression().fit(X_smote, y_smote)
+
+    rows = []
+    for name, model in [("none", none), ("class_weight_balanced", balanced), ("smote", smote)]:
+        rows.append({"strategy": name, **score_at_default_cutoff(model, X_test_scaled, y_test)})
+    results = pd.DataFrame(rows, columns=["strategy", "accuracy", "precision", "recall", "f1", "roc_auc"])
+    smote_counts = {"smote_train_rows": int(len(y_smote)),
+                    "smote_train_churners": int(np.sum(y_smote))}
+    return results, smote_counts
+
+
 def write_csv(df, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     df.to_csv(path, index=False)
@@ -257,13 +310,8 @@ def main():
     print(f"Features: {X.shape[0]} rows x {X.shape[1]} columns -> {list(X.columns)}")
     print(f"Churners: {int(y.sum())} of {len(y)} ({y.mean():.1%})")
 
-    # Task 1: split and lazy baseline
+    # Task 1: split and lazy baseline (written below, once Task 4 has added the SMOTE counts)
     baseline = split_and_baseline(X_train, X_test, y_train, y_test)
-    # Task 4 will add smote_train_rows and smote_train_churners here before writing.
-    write_json(baseline, SPLIT_BASELINE_PATH)
-    print(f"Wrote {SPLIT_BASELINE_PATH}")
-    for key, value in baseline.items():
-        print(f"  {key}: {value}")
 
     # Task 2: hunt for leakage (every later task uses the clean feature set only)
     scan = leakage_scan(df, y)
@@ -282,7 +330,20 @@ def main():
     print(models[["model", "cv_f1_mean", "cv_auc_mean", "cv_auc_low", "cv_auc_high",
                   "cv_accuracy_mean", "train_accuracy_mean", "fit_seconds_mean"]].to_string(index=False))
 
-    # Tasks 4-6 will be called from here.
+    # Task 4: handle the class imbalance three ways
+    imbalance, smote_counts = imbalance_comparison(X_train, X_test, y_train, y_test)
+    write_csv(imbalance, IMBALANCE_PATH)
+    print(f"Wrote {IMBALANCE_PATH}")
+    print(imbalance.to_string(index=False))
+
+    # Task 1 + Task 4: the split, the lazy baseline and the training rows after SMOTE
+    baseline.update(smote_counts)
+    write_json(baseline, SPLIT_BASELINE_PATH)
+    print(f"Wrote {SPLIT_BASELINE_PATH}")
+    for key, value in baseline.items():
+        print(f"  {key}: {value}")
+
+    # Tasks 5-6 will be called from here.
 
 
 if __name__ == "__main__":
