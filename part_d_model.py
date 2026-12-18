@@ -9,7 +9,8 @@ This file grows over six tasks:
   * Fixed set-up: features, encoding, split, pipeline and cross-validation (used by every task)
   * Task 1: split and lazy baseline                -> outputs/split_and_baseline.json
             (Task 4 adds smote_train_rows and smote_train_churners to the same file)
-  * Task 2: hunt for leakage                        (added in the next task)
+  * Task 2: hunt for leakage                        -> outputs/leakage_scan.csv,
+                                                       outputs/leakage_model_comparison.csv
   * Task 3: compare 16 model families               (added later)
   * Task 4: handle the class imbalance three ways   (added later)
   * Task 5: choose the outreach threshold by rupees (added later)
@@ -23,13 +24,16 @@ import os
 import numpy as np
 import pandas as pd
 from sklearn.impute import SimpleImputer
-from sklearn.metrics import accuracy_score, recall_score
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, recall_score, roc_auc_score
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 FEATURES_PATH = os.path.join("outputs", "subscriber_features.csv")
 SPLIT_BASELINE_PATH = os.path.join("outputs", "split_and_baseline.json")
+LEAKAGE_SCAN_PATH = os.path.join("outputs", "leakage_scan.csv")
+LEAKAGE_MODELS_PATH = os.path.join("outputs", "leakage_model_comparison.csv")
 
 SEED = 42                     # every random choice in Part D
 TEST_SIZE = 0.2
@@ -45,6 +49,9 @@ CATEGORICAL_FEATURES = ["line", "contract"]
 CANDIDATES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
 # An empty count means "no ticket", so these two are filled with 0 before anything else.
 COUNT_COLUMNS = ["tickets_90d", "high_priority_tickets"]
+# Recorded as part of the cancellation process, i.e. AFTER the subscriber decided to leave.
+LEAK_CANDIDATES = ["retention_offer_declined", "cancellation_reason"]
+LEAK_FLAG_AUC = 0.90          # a single feature this predictive on its own is flagged as a leak
 
 
 # ================================================================ fixed set-up
@@ -105,6 +112,73 @@ def split_and_baseline(X_train, X_test, y_train, y_test):
     }
 
 
+# ================================================================ Task 2: hunt for leakage
+
+def logistic_regression():
+    """The plain logistic regression used throughout Part D."""
+    return LogisticRegression(max_iter=1000, random_state=SEED)
+
+
+def cancellation_flag(df):
+    """cancellation_reason as a 0/1 indicator: 1 when the text is not empty."""
+    return df["cancellation_reason"].fillna("").astype(str).str.strip().ne("").astype(int)
+
+
+def leakage_scan(df, y):
+    """Direction-free single-feature ROC-AUC, max(a, 1 - a), of each of the nine numeric
+    candidates and the two leak candidates, on all 2,388 rows. AUC 0.5 = no signal,
+    1.0 = the feature alone separates churners perfectly. Flagged when >= 0.90.
+    The dummy-encoded line and contract columns are not scanned."""
+    scan = df[NUMERIC_FEATURES].copy()
+    scan["avg_resolution_hours"] = scan["avg_resolution_hours"].fillna(
+        scan["avg_resolution_hours"].median())
+    scan["retention_offer_declined"] = df["retention_offer_declined"]
+    scan["cancellation_reason"] = cancellation_flag(df)
+
+    rows = []
+    for feature in scan.columns:
+        auc = roc_auc_score(y, scan[feature])
+        auc = max(auc, 1 - auc)        # a feature that predicts "stays" is as useful as one for "leaves"
+        rows.append({"feature": feature, "single_feature_auc": round(float(auc), DECIMALS),
+                     "flagged": bool(auc >= LEAK_FLAG_AUC)})
+    return pd.DataFrame(rows, columns=["feature", "single_feature_auc", "flagged"])
+
+
+def coefficient_summary(pipeline):
+    """Largest absolute coefficient, and the median absolute coefficient of all the others."""
+    coefs = np.abs(pipeline[-1].coef_[0])
+    largest = int(np.argmax(coefs))
+    return float(coefs[largest]), float(np.median(np.delete(coefs, largest)))
+
+
+def leakage_model_comparison(df, X, y, X_train, X_test, y_train, y_test):
+    """Train the logistic regression twice on the SAME training rows: on the clean features, and
+    on the clean features plus the two leak candidates. Score both on the test rows."""
+    X_leaky = X.copy()
+    X_leaky["retention_offer_declined"] = df["retention_offer_declined"].astype(float)
+    X_leaky["cancellation_reason"] = cancellation_flag(df).astype(float)
+
+    variants = {
+        "clean": (X_train, X_test),
+        "with_leaks": (X_leaky.loc[X_train.index], X_leaky.loc[X_test.index]),
+    }
+    rows = []
+    for name, (train_rows, test_rows) in variants.items():
+        model = make_model_pipeline(logistic_regression()).fit(train_rows, y_train)
+        test_auc = roc_auc_score(y_test, model.predict_proba(test_rows)[:, 1])
+        largest, median_others = coefficient_summary(model)
+        rows.append({"variant": name, "test_auc": round(float(test_auc), DECIMALS),
+                     "largest_abs_coefficient": round(largest, DECIMALS),
+                     "median_abs_other_coefficients": round(median_others, DECIMALS)})
+    return pd.DataFrame(rows, columns=["variant", "test_auc", "largest_abs_coefficient",
+                                       "median_abs_other_coefficients"])
+
+
+def write_csv(df, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    df.to_csv(path, index=False)
+
+
 def write_json(data, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -129,7 +203,17 @@ def main():
     for key, value in baseline.items():
         print(f"  {key}: {value}")
 
-    # Tasks 2-6 will be called from here.
+    # Task 2: hunt for leakage (every later task uses the clean feature set only)
+    scan = leakage_scan(df, y)
+    write_csv(scan, LEAKAGE_SCAN_PATH)
+    print(f"Wrote {LEAKAGE_SCAN_PATH}")
+    print(scan.to_string(index=False))
+    comparison = leakage_model_comparison(df, X, y, X_train, X_test, y_train, y_test)
+    write_csv(comparison, LEAKAGE_MODELS_PATH)
+    print(f"Wrote {LEAKAGE_MODELS_PATH}")
+    print(comparison.to_string(index=False))
+
+    # Tasks 3-6 will be called from here.
 
 
 if __name__ == "__main__":
