@@ -11,7 +11,7 @@ This file grows over six tasks:
             (Task 4 adds smote_train_rows and smote_train_churners to the same file)
   * Task 2: hunt for leakage                        -> outputs/leakage_scan.csv,
                                                        outputs/leakage_model_comparison.csv
-  * Task 3: compare 16 model families               (added later)
+  * Task 3: compare 16 model families               -> outputs/model_comparison.csv
   * Task 4: handle the class imbalance three ways   (added later)
   * Task 5: choose the outreach threshold by rupees (added later)
   * Task 6: read the model and score everyone       (added later)
@@ -23,17 +23,21 @@ import os
 
 import numpy as np
 import pandas as pd
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, recall_score, roc_auc_score
-from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.model_selection import StratifiedKFold, cross_validate, train_test_split
+from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.tree import DecisionTreeClassifier
 
 FEATURES_PATH = os.path.join("outputs", "subscriber_features.csv")
 SPLIT_BASELINE_PATH = os.path.join("outputs", "split_and_baseline.json")
 LEAKAGE_SCAN_PATH = os.path.join("outputs", "leakage_scan.csv")
 LEAKAGE_MODELS_PATH = os.path.join("outputs", "leakage_model_comparison.csv")
+MODEL_COMPARISON_PATH = os.path.join("outputs", "model_comparison.csv")
 
 SEED = 42                     # every random choice in Part D
 TEST_SIZE = 0.2
@@ -174,6 +178,64 @@ def leakage_model_comparison(df, X, y, X_train, X_test, y_train, y_test):
                                        "median_abs_other_coefficients"])
 
 
+# ================================================================ Task 3: compare model families
+
+def candidate_models():
+    """The sixteen models of the brief, by name. random_state=42 wherever the class accepts it
+    (KNN has no randomness); max_iter=1000 for logistic regression; KNN is Euclidean unless p=1."""
+    return {
+        "lr": logistic_regression(),
+        "knn_k3": KNeighborsClassifier(n_neighbors=3),
+        "knn_k5": KNeighborsClassifier(n_neighbors=5),
+        "knn_k7": KNeighborsClassifier(n_neighbors=7),
+        "knn_k9": KNeighborsClassifier(n_neighbors=9),
+        "knn_k11": KNeighborsClassifier(n_neighbors=11),
+        "knn_k7_manhattan": KNeighborsClassifier(n_neighbors=7, p=1),
+        "dt_entropy": DecisionTreeClassifier(criterion="entropy", random_state=SEED),
+        "dt_gini": DecisionTreeClassifier(criterion="gini", random_state=SEED),
+        "dt_entropy_d4": DecisionTreeClassifier(criterion="entropy", max_depth=4, random_state=SEED),
+        "rf_10": RandomForestClassifier(n_estimators=10, random_state=SEED),
+        "rf_20": RandomForestClassifier(n_estimators=20, random_state=SEED),
+        "rf_50": RandomForestClassifier(n_estimators=50, random_state=SEED),
+        "rf_100": RandomForestClassifier(n_estimators=100, random_state=SEED),
+        "gb_lr0.1": GradientBoostingClassifier(learning_rate=0.1, max_depth=3, n_estimators=100,
+                                               random_state=SEED),
+        "gb_lr0.5": GradientBoostingClassifier(learning_rate=0.5, max_depth=3, n_estimators=100,
+                                               random_state=SEED),
+    }
+
+
+MODEL_COMPARISON_COLUMNS = ["model", "cv_f1_mean", "cv_f1_std", "cv_auc_mean", "cv_auc_std",
+                            "cv_auc_low", "cv_auc_high", "cv_accuracy_mean",
+                            "train_accuracy_mean", "fit_seconds_mean"]
+
+
+def compare_models(X_train, y_train):
+    """5-fold stratified cross-validation of every model inside the imputer -> scaler pipeline,
+    on the training rows only. Means and sample standard deviations (n - 1) over the folds;
+    cv_auc_low / cv_auc_high = mean -/+ 2 x std. train_accuracy_mean is the accuracy on the
+    folds each model was trained on: far above cv accuracy means the model memorises."""
+    rows = []
+    for name, model in candidate_models().items():
+        scores = cross_validate(make_model_pipeline(model), X_train, y_train, cv=make_cv(),
+                                scoring=["f1", "roc_auc", "accuracy"], return_train_score=True)
+        f1, auc = scores["test_f1"], scores["test_roc_auc"]
+        auc_mean, auc_std = float(np.mean(auc)), sample_std(auc)
+        rows.append({
+            "model": name,
+            "cv_f1_mean": round(float(np.mean(f1)), DECIMALS),
+            "cv_f1_std": round(sample_std(f1), DECIMALS),
+            "cv_auc_mean": round(auc_mean, DECIMALS),
+            "cv_auc_std": round(auc_std, DECIMALS),
+            "cv_auc_low": round(auc_mean - 2 * auc_std, DECIMALS),
+            "cv_auc_high": round(auc_mean + 2 * auc_std, DECIMALS),
+            "cv_accuracy_mean": round(float(np.mean(scores["test_accuracy"])), DECIMALS),
+            "train_accuracy_mean": round(float(np.mean(scores["train_accuracy"])), DECIMALS),
+            "fit_seconds_mean": round(float(np.mean(scores["fit_time"])), DECIMALS),
+        })
+    return pd.DataFrame(rows, columns=MODEL_COMPARISON_COLUMNS)
+
+
 def write_csv(df, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     df.to_csv(path, index=False)
@@ -213,7 +275,14 @@ def main():
     print(f"Wrote {LEAKAGE_MODELS_PATH}")
     print(comparison.to_string(index=False))
 
-    # Tasks 3-6 will be called from here.
+    # Task 3: compare 16 model families with cross-validation (training rows only)
+    models = compare_models(X_train, y_train)
+    write_csv(models, MODEL_COMPARISON_PATH)
+    print(f"Wrote {MODEL_COMPARISON_PATH}")
+    print(models[["model", "cv_f1_mean", "cv_auc_mean", "cv_auc_low", "cv_auc_high",
+                  "cv_accuracy_mean", "train_accuracy_mean", "fit_seconds_mean"]].to_string(index=False))
+
+    # Tasks 4-6 will be called from here.
 
 
 if __name__ == "__main__":
