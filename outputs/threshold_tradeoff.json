@@ -1,0 +1,13 @@
+{
+  "test_subscribers": 478,
+  "net_value_threshold": 0.3,
+  "f1_optimal_threshold": 0.25,
+  "rupees_lost_by_choosing_f1_threshold_inr": 460.0,
+  "f1_at_net_value_threshold": 0.5441,
+  "f1_at_f1_optimal_threshold": 0.5442,
+  "doubled_contact_cost_inr": 1000,
+  "best_threshold_at_doubled_cost": 0.7,
+  "net_value_at_doubled_cost_inr": 8880.0,
+  "net_value_at_doubled_cost_if_threshold_kept_inr": -7840.0,
+  "best_at_top_of_tested_grid": true
+}

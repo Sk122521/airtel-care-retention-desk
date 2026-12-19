@@ -15,7 +15,9 @@ This file grows over six tasks:
   * Task 4: handle the class imbalance three ways   -> outputs/imbalance_comparison.csv,
                                                        smote_train_rows / smote_train_churners
                                                        in outputs/split_and_baseline.json
-  * Task 5: choose the outreach threshold by rupees (added later)
+  * Task 5: choose the outreach threshold by rupees -> outputs/threshold_table.csv,
+                                                       outputs/chosen_threshold.json
+            plus, for README D-4: outputs/threshold_cost_doubled.csv, outputs/threshold_tradeoff.json
   * Task 6: read the model and score everyone       (added later)
 
 Run from the repository root, after Part B:  python part_d_model.py
@@ -43,11 +45,22 @@ LEAKAGE_SCAN_PATH = os.path.join("outputs", "leakage_scan.csv")
 LEAKAGE_MODELS_PATH = os.path.join("outputs", "leakage_model_comparison.csv")
 MODEL_COMPARISON_PATH = os.path.join("outputs", "model_comparison.csv")
 IMBALANCE_PATH = os.path.join("outputs", "imbalance_comparison.csv")
+THRESHOLD_TABLE_PATH = os.path.join("outputs", "threshold_table.csv")
+CHOSEN_THRESHOLD_PATH = os.path.join("outputs", "chosen_threshold.json")
+THRESHOLD_DOUBLED_PATH = os.path.join("outputs", "threshold_cost_doubled.csv")
+THRESHOLD_TRADEOFF_PATH = os.path.join("outputs", "threshold_tradeoff.json")
 
 SEED = 42                     # every random choice in Part D
 TEST_SIZE = 0.2
 CV_FOLDS = 5
 DECIMALS = 4
+
+# Task 5 economics (fixed by the brief), in INR
+CONTACT_COST_INR = 500        # cost of contacting one subscriber
+RETAINED_SHARE = 0.35         # share of contacted churners who are retained
+RETAINED_VALUE_INR = 4800     # value of one retained subscriber
+# 0.10, 0.15, ..., 0.70 (13 values); round() removes floating-point noise such as 0.15000000000000002
+THRESHOLDS = [round(0.10 + 0.05 * i, 2) for i in range(13)]
 
 TARGET = "churned"
 # The clean candidate features: nine numeric columns and two categorical ones.
@@ -289,6 +302,83 @@ def imbalance_comparison(X_train, X_test, y_train, y_test):
     return results, smote_counts
 
 
+# ================================================================ Task 5: threshold by money
+
+def net_value_inr(tp, fp, contact_cost=CONTACT_COST_INR):
+    """net_value_inr = tp x 0.35 x 4800 - (tp + fp) x contact cost: the value of the churners
+    the calls retain, minus the cost of every call made."""
+    return tp * RETAINED_SHARE * RETAINED_VALUE_INR - (tp + fp) * contact_cost
+
+
+def threshold_table(probability, y_true, contact_cost=CONTACT_COST_INR):
+    """One row per threshold. A subscriber is contacted when the churn probability is AT LEAST
+    the threshold. tp = churners contacted, fp = stayers contacted, fn = churners missed."""
+    y_true = np.asarray(y_true)
+    rows = []
+    for threshold in THRESHOLDS:
+        contacted = probability >= threshold
+        tp = int(np.sum(contacted & (y_true == 1)))
+        fp = int(np.sum(contacted & (y_true == 0)))
+        fn = int(np.sum(~contacted & (y_true == 1)))
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        rows.append({"threshold": threshold, "tp": tp, "fp": fp, "fn": fn,
+                     "precision": round(precision, DECIMALS), "recall": round(recall, DECIMALS),
+                     "f1": round(f1, DECIMALS),
+                     "net_value_inr": round(net_value_inr(tp, fp, contact_cost), 2)})
+    return pd.DataFrame(rows, columns=["threshold", "tp", "fp", "fn", "precision", "recall",
+                                       "f1", "net_value_inr"])
+
+
+def best_row(table, column):
+    """The row with the highest value in `column`; on a tie, the LOWER threshold.
+    Values within 1e-9 of the best count as a tie (floating-point noise)."""
+    best = table[column].max()
+    tied = table[np.isclose(table[column], best, rtol=0, atol=1e-9)]
+    return tied.sort_values("threshold").iloc[0]
+
+
+def plain_lr_test_probabilities(X_train, X_test, y_train):
+    """The plain logistic regression from the training split, as in Task 2's clean variant."""
+    model = make_model_pipeline(logistic_regression()).fit(X_train, y_train)
+    return model, model.predict_proba(X_test)[:, 1]
+
+
+def choose_threshold(probability, y_test):
+    """The threshold table at INR 500 per contact, the chosen thresholds, and the same table
+    with the contact cost doubled to INR 1,000 (for README D-4)."""
+    table = threshold_table(probability, y_test)
+    by_money = best_row(table, "net_value_inr")
+    by_f1 = best_row(table, "f1")
+    chosen = {
+        "threshold": float(by_money["threshold"]),
+        "net_value_inr": float(by_money["net_value_inr"]),
+        "f1_optimal_threshold": float(by_f1["threshold"]),
+        "net_value_at_f1_optimal_inr": float(by_f1["net_value_inr"]),
+    }
+
+    doubled_cost = 2 * CONTACT_COST_INR
+    doubled = threshold_table(probability, y_test, contact_cost=doubled_cost)
+    doubled_best = best_row(doubled, "net_value_inr")
+    tradeoff = {
+        "test_subscribers": int(len(y_test)),
+        "net_value_threshold": chosen["threshold"],
+        "f1_optimal_threshold": chosen["f1_optimal_threshold"],
+        "rupees_lost_by_choosing_f1_threshold_inr": round(
+            chosen["net_value_inr"] - chosen["net_value_at_f1_optimal_inr"], 2),
+        "f1_at_net_value_threshold": float(by_money["f1"]),
+        "f1_at_f1_optimal_threshold": float(by_f1["f1"]),
+        "doubled_contact_cost_inr": doubled_cost,
+        "best_threshold_at_doubled_cost": float(doubled_best["threshold"]),
+        "net_value_at_doubled_cost_inr": float(doubled_best["net_value_inr"]),
+        "net_value_at_doubled_cost_if_threshold_kept_inr": float(
+            doubled.loc[doubled["threshold"] == chosen["threshold"], "net_value_inr"].iloc[0]),
+        "best_at_top_of_tested_grid": bool(doubled_best["threshold"] == max(THRESHOLDS)),
+    }
+    return table, chosen, doubled, tradeoff
+
+
 def write_csv(df, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     df.to_csv(path, index=False)
@@ -343,7 +433,22 @@ def main():
     for key, value in baseline.items():
         print(f"  {key}: {value}")
 
-    # Tasks 5-6 will be called from here.
+    # Task 5: choose the outreach threshold by rupees (plain logistic regression, test rows)
+    _lr_model, test_probability = plain_lr_test_probabilities(X_train, X_test, y_train)
+    table, chosen, doubled, tradeoff = choose_threshold(test_probability, y_test)
+    write_csv(table, THRESHOLD_TABLE_PATH)
+    write_json(chosen, CHOSEN_THRESHOLD_PATH)
+    write_csv(doubled, THRESHOLD_DOUBLED_PATH)
+    write_json(tradeoff, THRESHOLD_TRADEOFF_PATH)
+    print(f"Wrote {THRESHOLD_TABLE_PATH}, {CHOSEN_THRESHOLD_PATH}, {THRESHOLD_DOUBLED_PATH}, "
+          f"{THRESHOLD_TRADEOFF_PATH}")
+    print(table.to_string(index=False))
+    for key, value in chosen.items():
+        print(f"  {key}: {value}")
+    print(f"  doubled contact cost: best threshold {tradeoff['best_threshold_at_doubled_cost']} "
+          f"(INR {tradeoff['net_value_at_doubled_cost_inr']:,.0f})")
+
+    # Task 6 will be called from here.
 
 
 if __name__ == "__main__":
