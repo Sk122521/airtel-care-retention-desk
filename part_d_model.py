@@ -18,7 +18,9 @@ This file grows over six tasks:
   * Task 5: choose the outreach threshold by rupees -> outputs/threshold_table.csv,
                                                        outputs/chosen_threshold.json
             plus, for README D-4: outputs/threshold_cost_doubled.csv, outputs/threshold_tradeoff.json
-  * Task 6: read the model and score everyone       (added later)
+  * Task 6: read the model and score everyone       -> outputs/lr_coefficients.csv,
+                                                       outputs/churn_scores.csv,
+                                                       outputs/churn_scores_summary.json
 
 Run from the repository root, after Part B:  python part_d_model.py
 """
@@ -33,7 +35,8 @@ from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (accuracy_score, f1_score, precision_score, recall_score,
                              roc_auc_score)
-from sklearn.model_selection import StratifiedKFold, cross_validate, train_test_split
+from sklearn.model_selection import (StratifiedKFold, cross_val_predict, cross_validate,
+                                     train_test_split)
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -49,6 +52,9 @@ THRESHOLD_TABLE_PATH = os.path.join("outputs", "threshold_table.csv")
 CHOSEN_THRESHOLD_PATH = os.path.join("outputs", "chosen_threshold.json")
 THRESHOLD_DOUBLED_PATH = os.path.join("outputs", "threshold_cost_doubled.csv")
 THRESHOLD_TRADEOFF_PATH = os.path.join("outputs", "threshold_tradeoff.json")
+COEFFICIENTS_PATH = os.path.join("outputs", "lr_coefficients.csv")
+CHURN_SCORES_PATH = os.path.join("outputs", "churn_scores.csv")
+CHURN_SUMMARY_PATH = os.path.join("outputs", "churn_scores_summary.json")
 
 SEED = 42                     # every random choice in Part D
 TEST_SIZE = 0.2
@@ -379,6 +385,53 @@ def choose_threshold(probability, y_test):
     return table, chosen, doubled, tradeoff
 
 
+# ================================================================ Task 6: read the model, score everyone
+
+RISK_BANDS = ["High", "Medium", "Low"]
+
+
+def lr_coefficients(lr_pipeline, feature_names):
+    """The 12 coefficients of the plain logistic regression fitted on the training rows. The
+    features were standardised, so each coefficient is the change in log-odds of churn for a
+    one-standard-deviation increase: the sign gives the direction, the size compares features."""
+    return pd.DataFrame({"feature": list(feature_names),
+                         "coefficient": np.round(lr_pipeline[-1].coef_[0], DECIMALS)},
+                        columns=["feature", "coefficient"])
+
+
+def out_of_fold_probabilities(X, y):
+    """Churn probability for all 2,388 subscribers, each predicted by a model trained on the
+    OTHER four folds: cross_val_predict(pipeline, X, y, cv=StratifiedKFold(5, shuffle=True,
+    random_state=42), method="predict_proba"). No subscriber is scored by a model that saw them."""
+    probability = cross_val_predict(make_model_pipeline(logistic_regression()), X, y,
+                                    cv=make_cv(), method="predict_proba")[:,1]
+    return np.round(probability, DECIMALS)
+
+
+def risk_band(probability, threshold):
+    """High when the probability is at least T, Medium when at least T / 2, otherwise Low."""
+    return np.where(probability >= threshold, "High",
+                    np.where(probability >= threshold / 2, "Medium", "Low"))
+
+
+def score_everyone(df, X, y, threshold):
+    """churn_scores (subscriber_id, churn_probability, risk_band) in file order, and its summary:
+    out-of-fold ROC-AUC, the threshold, the rows per band and the ACTUAL churn rate per band."""
+    probability = out_of_fold_probabilities(X, y)
+    bands = risk_band(probability, threshold)
+    scores = pd.DataFrame({"subscriber_id": df["subscriber_id"], "churn_probability": probability,
+                           "risk_band": bands}, columns=["subscriber_id", "churn_probability", "risk_band"])
+    actual = y.to_numpy()
+    summary = {
+        "oof_roc_auc": round(float(roc_auc_score(actual, probability)), DECIMALS),
+        "threshold": float(threshold),
+        "rows_per_band": {band: int(np.sum(bands == band)) for band in RISK_BANDS},
+        "churn_rate_per_band": {band: round(float(actual[bands == band].mean()), DECIMALS)
+                                for band in RISK_BANDS},
+    }
+    return scores, summary
+
+
 def write_csv(df, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     df.to_csv(path, index=False)
@@ -434,7 +487,7 @@ def main():
         print(f"  {key}: {value}")
 
     # Task 5: choose the outreach threshold by rupees (plain logistic regression, test rows)
-    _lr_model, test_probability = plain_lr_test_probabilities(X_train, X_test, y_train)
+    lr_model, test_probability = plain_lr_test_probabilities(X_train, X_test, y_train)
     table, chosen, doubled, tradeoff = choose_threshold(test_probability, y_test)
     write_csv(table, THRESHOLD_TABLE_PATH)
     write_json(chosen, CHOSEN_THRESHOLD_PATH)
@@ -448,7 +501,17 @@ def main():
     print(f"  doubled contact cost: best threshold {tradeoff['best_threshold_at_doubled_cost']} "
           f"(INR {tradeoff['net_value_at_doubled_cost_inr']:,.0f})")
 
-    # Task 6 will be called from here.
+    # Task 6: read the model and score everyone at the chosen threshold T (from Task 5's code)
+    coefficients = lr_coefficients(lr_model, X.columns)
+    write_csv(coefficients, COEFFICIENTS_PATH)
+    print(f"Wrote {COEFFICIENTS_PATH}")
+    print(coefficients.to_string(index=False))
+    scores, summary = score_everyone(df, X, y, threshold=chosen["threshold"])
+    write_csv(scores, CHURN_SCORES_PATH)
+    write_json(summary, CHURN_SUMMARY_PATH)
+    print(f"Wrote {CHURN_SCORES_PATH} ({len(scores)} subscribers) and {CHURN_SUMMARY_PATH}")
+    for key, value in summary.items():
+        print(f"  {key}: {value}")
 
 
 if __name__ == "__main__":
