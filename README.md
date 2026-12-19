@@ -29,6 +29,9 @@ python part_c_stats.py           # descriptives, outliers, sampling, CLT, five t
 python charts.py                 # writes the three chart titles to outputs/chart_titles.json (no image is saved)
 python -m pytest -q tests/test_charts.py > outputs/pytest_charts.txt
 # Windows PowerShell: python -m pytest -q tests/test_charts.py | Out-File -Encoding utf8 outputs/pytest_charts.txt
+
+# Part D: churn model, leakage check and outreach threshold
+python part_d_model.py           # split, leakage, 16 models, imbalance, threshold by rupees, churn scores
 ```
 
 ## Part A: Ingest, Validate and Clean
@@ -156,6 +159,60 @@ I would use the **IQR rule at 1.5**: it flags every closed ticket that took more
 - **A looser rule**, IQR at 1.0 (more than 50.9 hours), sends 254 tickets: 94 more reviews (7.27% of closed tickets), adding workload for tickets that are only moderately slow.
 - **The z-score rule at 3** (more than 76.18 hours) sends 64 tickets, 96 fewer than the chosen rule, for the reason above.
 
+## Part D: Churn Model, Leakage Check and Outreach Threshold
+
+Everything in Part D is computed by `part_d_model.py` from `outputs/subscriber_features.csv` (2,388 subscribers, 331 churners), with every random choice set to 42.
+
+| Output file | What it shows |
+| --- | --- |
+| `outputs/split_and_baseline.json` | 1,910 training and 478 test subscribers; a lazy model that predicts "no churn" for everyone scores 0.8619 accuracy but 0 recall; SMOTE grows the training rows to 3,290 |
+| `outputs/leakage_scan.csv` | The single-feature AUC of 11 columns; `cancellation_reason` (1.0) and `retention_offer_declined` (0.9233) are flagged as leaks |
+| `outputs/leakage_model_comparison.csv` | Logistic regression with and without the two leak columns |
+| `outputs/model_comparison.csv` | 16 models compared with 5-fold cross-validation on the training rows |
+| `outputs/imbalance_comparison.csv` | No correction, class weights and SMOTE, scored on the 478 test subscribers |
+| `outputs/threshold_table.csv`, `outputs/chosen_threshold.json` | Net value in rupees at 13 outreach thresholds; the best is 0.30 |
+| `outputs/threshold_cost_doubled.csv`, `outputs/threshold_tradeoff.json` | The same choice with the contact cost doubled, and the figures quoted in D-4 |
+| `outputs/lr_coefficients.csv` | The 12 coefficients of the logistic regression, on standardised features |
+| `outputs/churn_scores.csv`, `outputs/churn_scores_summary.json` | An out-of-fold churn probability and risk band for every subscriber (out-of-fold AUC 0.8727) |
+
+### D-1. Which columns are leaks, and how to catch the next one
+
+`cancellation_reason` and `retention_offer_declined` are leaks. Both are recorded during the cancellation process: a subscriber only has a cancellation reason, and is only offered and declines a retention deal, once they have already decided to leave. At the moment of prediction, before anyone has cancelled, neither column exists yet. The scan in `outputs/leakage_scan.csv` shows it: on its own, `cancellation_reason` separates churners perfectly (single-feature AUC 1.0) and `retention_offer_declined` almost perfectly (0.9233), while the strongest legitimate feature, `usage_change_pct`, reaches 0.7226. Adding the two columns lifts the logistic regression's test AUC from 0.8602 to a "perfect" 1.0, with its largest coefficient at 3.6446 against a median of 0.1708 for the others (`outputs/leakage_model_comparison.csv`): the model reads the answer instead of learning a pattern.
+
+**One production check:** run the same single-feature AUC scan on every new candidate column before it enters the model, and block any column at 0.90 or above until someone confirms its value is known before the prediction date.
+
+### D-2. Trade-off: which model to ship
+
+From `outputs/model_comparison.csv` (5-fold cross-validation on the 1,910 training rows):
+
+- **I would ship the logistic regression (`lr`).** It has the highest cross-validated AUC, 0.8783, with a two-standard-deviation range of 0.8225 to 0.934, and the highest F1, 0.5447. Its training accuracy (0.9024) is almost the same as its cross-validated accuracy (0.8984), so it does not overfit.
+- **Rejected: the unlimited decision tree `dt_entropy`.** It fits the training rows perfectly (training accuracy 1.0) but reaches a cross-validated accuracy of only 0.8419 and the lowest AUC of all 16 models, 0.6708 (range 0.6493 to 0.6923): it memorises the training rows.
+- **Rejected: `knn_k3`.** Its AUC is 0.7353 (range 0.6611 to 0.8095), well below `lr`, and its training accuracy (0.9212) sits clearly above its cross-validated accuracy (0.8707).
+- **What the pick costs:** logistic regression assumes each feature pushes churn up or down in a straight line, so it cannot capture interactions between features the way gradient boosting does. `gb_lr0.1` comes close (AUC 0.8698, range 0.8237 to 0.9159, overlapping `lr`'s) and might overtake it on more data, but it is harder to explain and slower to train. In return `lr` is interpretable (D-5 reads its coefficients directly), fast, and the least exposed to overfitting.
+
+### D-3. Trade-off: handling the imbalance for a retention call list
+
+From `outputs/imbalance_comparison.csv` (logistic regression, 478 test subscribers, 0.5 cut-off):
+
+- With no correction the model finds only 0.3485 of the churners (recall), because only 331 of 2,388 subscribers churn and "stays" is the safe guess; its accuracy, 0.8849, looks good only for that reason.
+- **I would ship `class_weight_balanced`.** It raises recall to 0.7576, more than twice as many churners reached, and has the best F1, 0.5. SMOTE reaches almost the same (recall 0.7424, F1 0.4975) but needs synthetic churners added to the training rows (3,290 rows with 1,645 churners instead of 1,910 rows with 265, `outputs/split_and_baseline.json`) for no measured gain.
+- **What it costs:** accuracy falls from 0.8849 to 0.7908 and precision from 0.6571 to 0.3731, so only 0.3731 of the subscribers on the list are real churners and the rest are calls to people who would have stayed. Each of those calls costs money, which is why D-4 sets the final threshold by rupees rather than at 0.5.
+
+### D-4. Trade-off: the F1 threshold against the net-value threshold
+
+From `outputs/threshold_table.csv`, `outputs/chosen_threshold.json` and `outputs/threshold_tradeoff.json` (contact cost INR 500, 35% of contacted churners retained, INR 4,800 per retained subscriber, 478 test subscribers):
+
+- The net value peaks at the **0.30** threshold: INR 27,160. The F1-optimal threshold is **0.25** (F1 0.5442 against 0.5441 at 0.30), where the net value is INR 26,700. Choosing the F1 threshold would therefore **lose INR 460** on the 478 test subscribers: it contacts 40 churners and 41 stayers instead of 37 churners and 33 stayers, and the extra calls cost more than the extra churners retained bring in.
+- **If the contact cost doubled to INR 1,000** (`outputs/threshold_cost_doubled.csv`), the best threshold moves to **0.70**, the top of the tested grid, and the net value falls to INR 8,880; keeping 0.30 would lose INR 7,840. Because 0.70 is the last threshold tested, the true optimum may lie above it, so the grid should be extended before acting at that cost.
+
+### D-5. What the coefficients say
+
+From `outputs/lr_coefficients.csv` (standardised features, so the sizes compare):
+
+- **Act on falling usage.** `usage_change_pct` has the largest coefficient, −0.9399: subscribers whose data use drops from September to October are the most likely to leave. A sharp month-on-month drop should trigger a retention check-in.
+- **Move subscribers onto contracts and autopay.** `contract_two-year` (−0.5593), `contract_one-year` (−0.4344) and `autopay` (−0.4106) all go with lower churn, while `monthly_charges_inr` (+0.8951) goes with higher churn. A small discount for signing a contract or switching on autopay targets both at once.
+- **What the coefficients do not prove:** cause and effect. They show which features go together with churn in this data, not that changing a feature would stop a subscriber leaving; a subscriber who chooses a two-year contract may simply have been loyal already. Only a controlled trial, giving the offer to a random half of eligible subscribers, could show that it reduces churn.
+
 ## Trade-off ledger
 
 | Answer | Alternatives compared | Measured numbers and file | Choice | What it costs |
@@ -164,6 +221,9 @@ I would use the **IQR rule at 1.5**: it flags every closed ticket that took more
 | B-1 | SQLite, pandas and DuckDB for q07 and q08; UNION against UNION ALL | q08 in 0.018673 s / 0.235612 s / 0.009426 s (`outputs/engine_comparison.csv`); UNION ALL 1,501 against UNION 1,261 (`outputs/sql_q05_set_operations.csv`) | DuckDB for the nightly job; UNION to count distinct subscribers | A second engine to install and maintain, with no measurable gain at today's small size; UNION pays for a de-duplication step that UNION ALL skips |
 | C-2 | Studies of 40 against 160 tickets | Type I error 0.0685 against 0.0555, power at a true mean of 28 h 0.26 against 0.8915 (`outputs/error_rates.csv`); 120 extra tickets per study (`outputs/part_c_summary.json`) | 160 tickets per study | 4 times the review work in every study |
 | C-4 | IQR rule at 1.0, 1.5 and 3.0; z-score rule at 3 | 254 / 160 / 34 / 64 tickets flagged (`outputs/outliers.csv`); thresholds 50.9 / 59.9 / 86.9 / 76.18 h (`outputs/part_c_summary.json`) | IQR at 1.5 (more than 59.9 h) | 160 manual reviews (4.58% of closed tickets); tickets between 50.9 and 59.9 h, which the looser rule would catch, are not reviewed |
+| D-2 | 16 models: logistic regression, KNN (6), decision trees (3), random forests (4), gradient boosting (2) | `lr` cross-validated AUC 0.8783 (0.8225 to 0.934), training 0.9024 against cross-validated accuracy 0.8984; `dt_entropy` 1.0 against 0.8419 (`outputs/model_comparison.csv`) | Logistic regression | No feature interactions; `gb_lr0.1` (AUC 0.8698) might overtake it on more data |
+| D-3 | No correction, class weights, SMOTE | Recall 0.3485 / 0.7576 / 0.7424; accuracy 0.8849 / 0.7908 / 0.7929 (`outputs/imbalance_comparison.csv`) | Class weights | Precision falls from 0.6571 to 0.3731: more calls to subscribers who would have stayed |
+| D-4 | Net-value threshold 0.30 against F1 threshold 0.25; contact cost INR 500 against INR 1,000 | INR 27,160 against INR 26,700, a loss of INR 460 with the F1 threshold; best threshold 0.70 and INR 8,880 at INR 1,000 (`outputs/chosen_threshold.json`, `outputs/threshold_tradeoff.json`) | 0.30 | Fewer churners reached than at 0.25 (37 against 40); the choice depends on the assumed costs and moves to the edge of the grid if a call costs twice as much |
 
 ## Assumptions
 
@@ -201,3 +261,15 @@ Where the brief left a detail open, these choices were made.
 - The correlation heatmap uses every numeric column of `outputs/subscriber_features.csv`, including `retention_offer_declined`, so that the suspicious link is visible before Part D.
 - `outputs/part_c_summary.json` and `outputs/chart_titles.json` are extra files, not named in the brief, so that every number in C-1 to C-4 is written by code; `python charts.py` saves no image.
 - The pytest output is saved as UTF-8 text.
+
+**Part D**
+
+- The fixed set-up runs in this order: empty `tickets_90d` and `high_priority_tickets` are filled with 0, then `line` and `contract` are one-hot encoded (`drop_first=True`, 12 columns), then the data is split; the feature file is never sorted or shuffled.
+- In the leakage scan and in the `with_leaks` model, `cancellation_reason` is a 0/1 indicator (1 when it is not empty); the leak columns are used nowhere else.
+- In `outputs/leakage_model_comparison.csv`, `median_abs_other_coefficients` is the median absolute coefficient of all features except the largest one.
+- Standard deviations across cross-validation folds use n − 1.
+- Thresholds are built as `round(0.10 + 0.05 * i, 2)`; a subscriber is contacted when the probability is at least the threshold; on a tie in net value or F1 (within 1e-9) the lower threshold is taken.
+- The risk-band threshold T is read from the computed result of the threshold step, not typed.
+- Churn probabilities are rounded to 4 decimals, and the out-of-fold AUC is computed on those rounded probabilities.
+- `outputs/threshold_cost_doubled.csv` and `outputs/threshold_tradeoff.json` are extra files, not named in the brief, so that the rupee figures in D-4 are written by code.
+- `fit_seconds_mean` in `outputs/model_comparison.csv` changes from run to run and is informational only; the README quotes no fit times.
