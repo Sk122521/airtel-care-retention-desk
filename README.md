@@ -32,6 +32,9 @@ python -m pytest -q tests/test_charts.py > outputs/pytest_charts.txt
 
 # Part D: churn model, leakage check and outreach threshold
 python part_d_model.py           # split, leakage, 16 models, imbalance, threshold by rupees, churn scores
+
+# Part E: care assistant
+python part_e_extract.py         # E1: validated ticket extraction with retries, measured on 300 tickets
 ```
 
 ## Part A: Ingest, Validate and Clean
@@ -213,6 +216,31 @@ From `outputs/lr_coefficients.csv` (standardised features, so the sizes compare)
 - **Move subscribers onto contracts and autopay.** `contract_two-year` (−0.5593), `contract_one-year` (−0.4344) and `autopay` (−0.4106) all go with lower churn, while `monthly_charges_inr` (+0.8951) goes with higher churn. A small discount for signing a contract or switching on autopay targets both at once.
 - **What the coefficients do not prove:** cause and effect. They show which features go together with churn in this data, not that changing a feature would stop a subscriber leaving; a subscriber who chooses a two-year contract may simply have been loyal already. Only a controlled trial, giving the offer to a random half of eligible subscribers, could show that it reduces churn.
 
+## Part E: Care Assistant
+
+Part E runs offline against `mock_llm.py`, a rule-based stand-in for a language model and an embedding model: it needs no key and no network.
+
+### E1. Validated ticket extraction
+
+`contract.py` defines the JSON contract once, as the dictionary `CONTRACT`, and uses it both to write the prompt and to check the reply. `part_e_extract.py` asks the model for that JSON on the first 300 clean tickets; when a reply cannot be parsed, or parses but breaks the contract, the next prompt carries a line starting "Your previous response was invalid:" that says what was wrong. No code ever repairs a reply.
+
+| Output file | What it shows |
+| --- | --- |
+| `outputs/extraction_tradeoff.csv` | Accepted and rejected tickets, mean model calls per ticket and total prompt characters for max_attempts 1, 2 and 3 |
+| `outputs/extraction_results.csv` | One row per ticket at max_attempts 2: 293 accepted (230 at the first attempt, 63 at the second) and 7 rejected, all for `parse` |
+| `outputs/prompt_cleaning.json` | Removing "!" and repeated spaces cuts the 300 ticket texts from 30,747 to 28,469 characters (7.41%) |
+| `outputs/extraction_quality.json` | All 293 accepted tickets have the issue type their own category implies (agreement 1.0) |
+
+### E-1. Trade-off: how many attempts to allow
+
+From `outputs/extraction_tradeoff.csv`:
+
+- **The second attempt** raises the accepted tickets from 230 to 293. It costs 1.2333 model calls per ticket instead of 1.0, and 222,248 prompt characters instead of 172,469, because every retry resends the whole prompt plus the feedback line.
+- **The third attempt** buys nothing: still 293 accepted and 7 rejected. It costs 1.2567 calls per ticket and 227,545 prompt characters, because the 7 tickets that fail twice are simply asked a third time.
+- **I would ship `max_attempts = 2`**: it accepts every ticket that can be accepted at all, at the lower cost.
+- **What the 7 rejected tickets teach:** some failures do not fix themselves. Tickets T0013, T0054, T0095, T0136, T0177, T0259 and T0300 never answer in JSON on any attempt (`outputs/extraction_results.csv`), so more retries only add cost. After the last retry a ticket should be recorded with its reason and sent to a human queue, never retried without end or silently dropped.
+- **Prompt cleaning:** removing "!" and repeated spaces shortens the 300 ticket texts by 7.41% (30,747 to 28,469 characters, `outputs/prompt_cleaning.json`), which lowers the cost of every call while every accepted ticket still gets the right issue type (agreement 1.0, `outputs/extraction_quality.json`).
+
 ## Trade-off ledger
 
 | Answer | Alternatives compared | Measured numbers and file | Choice | What it costs |
@@ -224,6 +252,7 @@ From `outputs/lr_coefficients.csv` (standardised features, so the sizes compare)
 | D-2 | 16 models: logistic regression, KNN (6), decision trees (3), random forests (4), gradient boosting (2) | `lr` cross-validated AUC 0.8783 (0.8225 to 0.934), training 0.9024 against cross-validated accuracy 0.8984; `dt_entropy` 1.0 against 0.8419 (`outputs/model_comparison.csv`) | Logistic regression | No feature interactions; `gb_lr0.1` (AUC 0.8698) might overtake it on more data |
 | D-3 | No correction, class weights, SMOTE | Recall 0.3485 / 0.7576 / 0.7424; accuracy 0.8849 / 0.7908 / 0.7929 (`outputs/imbalance_comparison.csv`) | Class weights | Precision falls from 0.6571 to 0.3731: more calls to subscribers who would have stayed |
 | D-4 | Net-value threshold 0.30 against F1 threshold 0.25; contact cost INR 500 against INR 1,000 | INR 27,160 against INR 26,700, a loss of INR 460 with the F1 threshold; best threshold 0.70 and INR 8,880 at INR 1,000 (`outputs/chosen_threshold.json`, `outputs/threshold_tradeoff.json`) | 0.30 | Fewer churners reached than at 0.25 (37 against 40); the choice depends on the assumed costs and moves to the edge of the grid if a call costs twice as much |
+| E-1 | max_attempts 1, 2 and 3 | Accepted 230 / 293 / 293; mean calls per ticket 1.0 / 1.2333 / 1.2567; prompt characters 172,469 / 222,248 / 227,545 (`outputs/extraction_tradeoff.csv`) | max_attempts 2 | More calls and prompt characters than a single attempt; 7 tickets are still rejected and need a human |
 
 ## Assumptions
 
@@ -273,3 +302,12 @@ Where the brief left a detail open, these choices were made.
 - Churn probabilities are rounded to 4 decimals, and the out-of-fold AUC is computed on those rounded probabilities.
 - `outputs/threshold_cost_doubled.csv` and `outputs/threshold_tradeoff.json` are extra files, not named in the brief, so that the rupee figures in D-4 are written by code.
 - `fit_seconds_mean` in `outputs/model_comparison.csv` changes from run to run and is informational only; the README quotes no fit times.
+
+**Part E**
+
+- The contract is defined once, in `CONTRACT` in `contract.py`; the prompt carries it as `json.dumps(CONTRACT)` and `check()` reads the same dictionary, so the allowed values exist in one place only.
+- `check()` also reports keys that are not in the contract, a stricter check than the brief asks for; the mock model never adds keys, so no count changes.
+- In `amount_inr`, a boolean is not accepted as a number, although Python treats `True` as 1.
+- The feedback line goes before the `MESSAGE:` line, which always stays the last line of the prompt.
+- A rejected ticket records the reason for its last failure and counts all of its `max_attempts` calls in `mean_attempts`.
+- `outputs/extraction_results.csv` and `outputs/extraction_quality.json` both use the max_attempts 2 run; the agreement is computed over the accepted tickets only.
