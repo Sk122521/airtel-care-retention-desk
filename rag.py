@@ -1,3 +1,24 @@
+"""Part E2: grounded retrieval (RAG) over the fictional help-centre articles.
+
+The assistant may answer a customer only from the help-centre articles in data/kb_articles.csv.
+To do that it must first find the right piece of text: the articles are cut into chunks, the
+chunks are embedded (turned into vectors), and the chunks most similar to a question are handed
+to the language model as its FACTS.
+
+This file grows over the E2 tasks:
+  * Task 1: chunk the knowledge base two ways, by article and by 20-word window
+  * Task 2: embed the chunks and questions with hash_embed and rank the chunks
+  * Task 3: answer with the six-rule system prompt
+  * Task 4: score the 40 questions
+  * Task 5: run the 24-configuration grid                     (added later)
+  * Task 6: choose the configuration                          (added later)
+  * Task 7: ablate the prompt                                 (added later)
+
+app.py (E4) imports the chunking, ranking and answering functions from this file, so the
+experiments run only under `if __name__ == "__main__":`.
+
+Run from the repository root:  python rag.py
+"""
 import os
 
 import numpy as np
@@ -148,6 +169,53 @@ def answer(question, store, k, threshold, system_prompt=SYSTEM_PROMPT):
     return mock_answer(build_answer_prompt(question, chunk_texts, system_prompt))
 
 
+# ================================================================ Task 4: score the 40 questions
+
+SCORE_COLUMNS = ["correct_answers", "wrong_answers", "over_refusals", "correct_refusals",
+                 "hallucinations"]
+
+
+def classify(reply, gold_article_id, article_text):
+    """The outcome of one answer.
+    A question WITH a gold article (30 questions):
+      correct_answer  the answer is a piece of that article's text (answer in article_text)
+      over_refusal    the answer is FALLBACK: the knowledge base had the answer, it was refused
+      wrong_answer    anything else (another article's sentence, an invented reply, ...)
+    A question WITHOUT a gold article (10 questions, nothing in the knowledge base answers them):
+      correct_refusal the answer is FALLBACK
+      wrong_answer    anything else
+    """
+    if gold_article_id:
+        if reply in article_text:
+            return "correct_answers"
+        if reply == FALLBACK:
+            return "over_refusals"
+        return "wrong_answers"
+    if reply == FALLBACK:
+        return "correct_refusals"
+    return "wrong_answers"
+
+
+def score(replies, questions, articles=None):
+    """Count the outcomes of the 40 replies (one per question, in the questions' order).
+    hallucinations counts replies equal to INVENTED, the stand-in model's made-up answer, on any
+    question; a hallucination is also counted as a wrong answer."""
+    if articles is None:
+        articles = load_articles()
+    article_text = dict(zip(articles["article_id"], articles["text"]))
+    counts = {column: 0 for column in SCORE_COLUMNS}
+    for reply, gold in zip(replies, questions["gold_article_id"]):
+        counts[classify(reply, gold, article_text.get(gold, ""))] += 1
+        if reply == INVENTED:
+            counts["hallucinations"] += 1
+    return counts
+
+
+def answer_all(questions, store, k, threshold, system_prompt=SYSTEM_PROMPT):
+    """The reply to every question for one configuration."""
+    return [answer(q, store, k, threshold, system_prompt) for q in questions["question"]]
+
+
 # ================================================================ run
 
 def main():
@@ -183,7 +251,14 @@ def main():
         reply = answer(question, article_store, k=3, threshold=0.30)
         print(f"Q: {question}\nA: {reply}")
 
-    # Tasks 4-7 will be called from here.
+    # Task 4: score the 40 questions for one configuration (Task 5 runs all 24)
+    replies = answer_all(questions, article_store, k=3, threshold=0.30)
+    counts = score(replies, questions, articles)
+    print(f"article, k=3, threshold 0.30 -> {counts}")
+    for question, reply in list(zip(questions["question"], replies))[:3]:
+        print(f"  {question} -> {reply}")
+
+    # Tasks 5-7 will be called from here.
 
 
 if __name__ == "__main__":
