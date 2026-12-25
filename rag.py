@@ -1,4 +1,25 @@
+"""Part E2: grounded retrieval (RAG) over the fictional help-centre articles.
 
+The assistant may answer a customer only from the help-centre articles in data/kb_articles.csv.
+To do that it must first find the right piece of text: the articles are cut into chunks, the
+chunks are embedded (turned into vectors), and the chunks most similar to a question are handed
+to the language model as its FACTS.
+
+This file grows over the E2 tasks:
+  * Task 1: chunk the knowledge base two ways, by article and by 20-word window
+  * Task 2: embed the chunks and questions with hash_embed and rank the chunks
+  * Task 3: answer with the six-rule system prompt
+  * Task 4: score the 40 questions
+  * Task 5: run the 24-configuration grid               -> outputs/retrieval_eval.csv
+  * Task 6: choose the configuration                    -> outputs/rag_choice.json
+  * Task 7: ablate the prompt                                 (added later)
+
+app.py (E4) imports the chunking, ranking and answering functions from this file, so the
+experiments run only under `if __name__ == "__main__":`.
+
+Run from the repository root:  python rag.py
+"""
+import json
 import os
 
 import numpy as np
@@ -8,8 +29,13 @@ from mock_llm import FALLBACK, INVENTED, REFUSAL, hash_embed, mock_answer
 
 KB_PATH = os.path.join("data", "kb_articles.csv")
 QUESTIONS_PATH = os.path.join("data", "kb_questions.csv")
-
 RETRIEVAL_EVAL_PATH = os.path.join("outputs", "retrieval_eval.csv")
+RAG_CHOICE_PATH = os.path.join("outputs", "rag_choice.json")
+
+# The grid of configurations (Task 5): 2 strategies x 2 values of k x 6 thresholds = 24 rows
+K_VALUES = [1, 3]                                       # chunks handed to the model as FACTS
+THRESHOLDS = [0.15, 0.20, 0.25, 0.30, 0.35, 0.40]       # minimum top similarity to answer at all
+
 STRATEGIES = ["article", "window"]
 WINDOW_WORDS = 20     # words per window chunk
 WINDOW_STEP = 10      # a new window starts every 10 words, so neighbouring windows overlap by 10
@@ -196,27 +222,71 @@ def answer_all(questions, store, k, threshold, system_prompt=SYSTEM_PROMPT):
     """The reply to every question for one configuration."""
     return [answer(q, store, k, threshold, system_prompt) for q in questions["question"]]
 
+
+# ================================================================ Task 5: the grid
+
+GRID_COLUMNS = ["strategy", "k", "threshold"] + SCORE_COLUMNS
+
+
 def run_grid(questions, stores, articles=None):
+    """Score the 40 questions for every configuration: strategy in (article, window), then
+    k in (1, 3), then threshold in (0.15, 0.20, 0.25, 0.30, 0.35, 0.40). 24 rows in that order."""
     rows = []
     for strategy in STRATEGIES:
-        store = stores[strategy]
-        for k in [1,3]:
-            for threshold in [0.15, 0.20, 0.25, 0.30, 0.35, 0.40]:
-                replies = answer_all(questions, store, k, threshold)
+        for k in K_VALUES:
+            for threshold in THRESHOLDS:
+                replies = answer_all(questions, stores[strategy], k, threshold)
                 counts = score(replies, questions, articles)
-                rows.append({
-                    "strategy" : strategy,
-                    "k" : k,
-                    "threshold" : threshold,
-                    **counts
-                })
-    return pd.DataFrame(rows, columns=["strategy","k","threshold"] + SCORE_COLUMNS)            
+                rows.append({"strategy": strategy, "k": k, "threshold": threshold, **counts})
+    return pd.DataFrame(rows, columns=GRID_COLUMNS)
+
+
+# ================================================================ Task 6: choose the configuration
+
+def choose_configuration(grid):
+    """The selection rule of the brief:
+      1. keep only the configurations with wrong_answers == 0 (never a confident wrong answer);
+      2. among them, take the most correct_answers + correct_refusals;
+      3. break ties by the HIGHER threshold, then the SMALLER k.
+    Returns the chosen row of the grid."""
+    safe = grid[grid["wrong_answers"] == 0].copy()
+    if safe.empty:
+        raise ValueError("no configuration has zero wrong answers")
+    safe["good_outcomes"] = safe["correct_answers"] + safe["correct_refusals"]
+    ranked = safe.sort_values(["good_outcomes", "threshold", "k"], ascending=[False, False, True],
+                              kind="stable")
+    return ranked.iloc[0]
+
+
+def rag_choice(grid, stores, questions):
+    """outputs/rag_choice.json: the chosen configuration, hit@1 of both strategies (the share of
+    the 30 answerable questions whose top-ranked chunk belongs to the gold article, under the same
+    stable ranking) and the number of chunks of each strategy."""
+    best = choose_configuration(grid)
+    hits_article, n_answerable = hit_at_1(stores["article"], questions)
+    hits_window, _ = hit_at_1(stores["window"], questions)
+    return {
+        "strategy": str(best["strategy"]),
+        "k": int(best["k"]),
+        "threshold": float(best["threshold"]),
+        "hit_at_1_article": round(hits_article / n_answerable, 4),
+        "hit_at_1_window": round(hits_window / n_answerable, 4),
+        "chunks_article": len(stores["article"]["chunks"]),
+        "chunks_window": len(stores["window"]["chunks"]),
+    }
+
+
+def write_json(data, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
 
 def write_csv(df, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    df.to_csv(path, index=False, float_format="%.2f")  
+    df.to_csv(path, index=False, float_format="%.2f")   # thresholds as 0.15, 0.20, ...
 
-   
+
 # ================================================================ run
 
 def main():
@@ -259,12 +329,19 @@ def main():
     for question, reply in list(zip(questions["question"], replies))[:3]:
         print(f"  {question} -> {reply}")
 
-    # Tasks 5-7 will be called from here.
+    # Task 5: run the 24-configuration grid
     grid = run_grid(questions, stores, articles)
     write_csv(grid, RETRIEVAL_EVAL_PATH)
     print(f"Wrote {RETRIEVAL_EVAL_PATH} ({len(grid)} configurations)")
     print(grid.to_string(index=False))
-    
+
+    # Task 6: choose the configuration (app.py reads this file in E4)
+    choice = rag_choice(grid, stores, questions)
+    write_json(choice, RAG_CHOICE_PATH)
+    print(f"Wrote {RAG_CHOICE_PATH}: {choice}")
+
+    # Task 7 will be called from here.
+
 
 if __name__ == "__main__":
     main()
