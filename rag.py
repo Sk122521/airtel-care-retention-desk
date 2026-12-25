@@ -1,24 +1,4 @@
-"""Part E2: grounded retrieval (RAG) over the fictional help-centre articles.
 
-The assistant may answer a customer only from the help-centre articles in data/kb_articles.csv.
-To do that it must first find the right piece of text: the articles are cut into chunks, the
-chunks are embedded (turned into vectors), and the chunks most similar to a question are handed
-to the language model as its FACTS.
-
-This file grows over the E2 tasks:
-  * Task 1: chunk the knowledge base two ways, by article and by 20-word window
-  * Task 2: embed the chunks and questions with hash_embed and rank the chunks
-  * Task 3: answer with the six-rule system prompt
-  * Task 4: score the 40 questions
-  * Task 5: run the 24-configuration grid                     (added later)
-  * Task 6: choose the configuration                          (added later)
-  * Task 7: ablate the prompt                                 (added later)
-
-app.py (E4) imports the chunking, ranking and answering functions from this file, so the
-experiments run only under `if __name__ == "__main__":`.
-
-Run from the repository root:  python rag.py
-"""
 import os
 
 import numpy as np
@@ -29,6 +9,7 @@ from mock_llm import FALLBACK, INVENTED, REFUSAL, hash_embed, mock_answer
 KB_PATH = os.path.join("data", "kb_articles.csv")
 QUESTIONS_PATH = os.path.join("data", "kb_questions.csv")
 
+RETRIEVAL_EVAL_PATH = os.path.join("outputs", "retrieval_eval.csv")
 STRATEGIES = ["article", "window"]
 WINDOW_WORDS = 20     # words per window chunk
 WINDOW_STEP = 10      # a new window starts every 10 words, so neighbouring windows overlap by 10
@@ -215,7 +196,27 @@ def answer_all(questions, store, k, threshold, system_prompt=SYSTEM_PROMPT):
     """The reply to every question for one configuration."""
     return [answer(q, store, k, threshold, system_prompt) for q in questions["question"]]
 
+def run_grid(questions, stores, articles=None):
+    rows = []
+    for strategy in STRATEGIES:
+        store = stores[strategy]
+        for k in [1,3]:
+            for threshold in [0.15, 0.20, 0.25, 0.30, 0.35, 0.40]:
+                replies = answer_all(questions, store, k, threshold)
+                counts = score(replies, questions, articles)
+                rows.append({
+                    "strategy" : strategy,
+                    "k" : k,
+                    "threshold" : threshold,
+                    **counts
+                })
+    return pd.DataFrame(rows, columns=["strategy","k","threshold"] + SCORE_COLUMNS)            
 
+def write_csv(df, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    df.to_csv(path, index=False, float_format="%.2f")  
+
+   
 # ================================================================ run
 
 def main():
@@ -259,7 +260,11 @@ def main():
         print(f"  {question} -> {reply}")
 
     # Tasks 5-7 will be called from here.
-
+    grid = run_grid(questions, stores, articles)
+    write_csv(grid, RETRIEVAL_EVAL_PATH)
+    print(f"Wrote {RETRIEVAL_EVAL_PATH} ({len(grid)} configurations)")
+    print(grid.to_string(index=False))
+    
 
 if __name__ == "__main__":
     main()
