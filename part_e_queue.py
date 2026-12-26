@@ -58,6 +58,7 @@ def evaluate(urgency_only, risk_aware, features):
         "risk_aware_churn_rate": round(risk_rate, DECIMALS),
         "risk_aware_lift": round(risk_rate / base_rate, DECIMALS),
          "urgency_only_low_band_tickets": int((urgency_only["risk_band"] == "Low").sum()), 
+         "risk_aware_high_band_tickets": int((risk_aware["risk_band"] == "High").sum()),   
     }
 
 
@@ -73,7 +74,7 @@ def main():
     print(f"Wrote {PRIORITY_QUEUE_PATH} (risk-aware queue, {len(risk_aware)} tickets "
           f"from {len(candidates)} accepted extractions)")
 
-    print(risk_aware.head(10).to_string(index=False))
+    print(risk_aware[QUEUE_COLUMNS].to_string(index=False))
 
     features = pd.read_csv(FEATURES_PATH, dtype={"subscriber_id": str},
                            usecols=["subscriber_id", "churned"])

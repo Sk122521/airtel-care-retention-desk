@@ -5,5 +5,6 @@
  "risk_aware_distinct_subscribers": 23,
  "risk_aware_churn_rate": 0.6087,
  "risk_aware_lift": 4.3914,
- "urgency_only_low_band_tickets": 17
+ "urgency_only_low_band_tickets": 17,
+ "risk_aware_high_band_tickets": 25
 }
